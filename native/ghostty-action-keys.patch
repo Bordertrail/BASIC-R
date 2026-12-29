@@ -1,0 +1,42 @@
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1183,6 +1183,8 @@
+ GHOSTTY_API ghostty_input_trigger_s ghostty_config_trigger(ghostty_config_t,
+                                                               const char*,
+                                                               uintptr_t);
++// Enumerate concrete, application-local shortcuts for one command.
++GHOSTTY_API void ghostty_config_action_keys(ghostty_config_t, const char *, uintptr_t, void *, void (*)(void *, ghostty_input_trigger_s));
+ // Enumerate only explicitly global, concrete shortcuts from a finalized config.
+ GHOSTTY_API void ghostty_config_global_shortcuts(ghostty_config_t, void (*)(ghostty_input_trigger_s, uint32_t));
+ GHOSTTY_API bool ghostty_config_key_is_binding(ghostty_config_t, ghostty_input_key_s);
+--- a/src/config/CApi.zig
++++ b/src/config/CApi.zig
+@@ -144,6 +144,28 @@
+     }
+ }
+ 
++// The reverse index exposes at most one trigger. The UI must also see
++// secondary and performable bindings, without stealing key sequences.
++export fn ghostty_config_action_keys(
++    self: *const Config,
++    str: [*]const u8,
++    len: usize,
++    ctx: *anyopaque,
++    receive: *const fn (*anyopaque, inputpkg.Binding.Trigger.C) callconv(.c) void,
++) void {
++    const action = inputpkg.Binding.Action.parse(str[0..len]) catch return;
++    var iter = self.keybind.set.bindings.iterator();
++    while (iter.next()) |entry| {
++        switch (entry.value_ptr.*) {
++            .leaf => |leaf| {
++                if (!leaf.flags.consumed or leaf.flags.global or leaf.flags.all) continue;
++                if (leaf.action.equal(action)) receive(ctx, entry.key_ptr.cval());
++            },
++            else => {},
++        }
++    }
++}
++
+ export fn ghostty_config_trigger(
+     self: *Config,
+     str: [*]const u8,

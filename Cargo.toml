@@ -1,0 +1,32 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["vendor/accesskit_macos", "vendor/gpui", "vendor/gpui_platform_macos", "vendor/gpui_platform_apple"]
+resolver = "3"
+
+[workspace.package]
+license = "MIT"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"
+
+# gpui_platform_macos 0.3.0, crates.io c824aeadb7d718d6407c7cb61912844a89e948085419446b641af737657d3afd
+# Local changes are marked "BASIC-R" in src/window.rs and src/platform.rs.
+[patch.crates-io]
+# accesskit_macos 0.26.3, crates.io ce02dc63b43f0c9296af9ac946312a2dc8814427d7a64d2d600971dac55b6076
+# AccessKit c88605b96d04431f9c3c792464a0f2f253480e94, platforms/macos.
+# BASIC-R exposes AXScrollArea and its row button selection in src/node.rs.
+accesskit_macos = { path = "vendor/accesskit_macos" }
+
+gpui_platform_macos = { path = "vendor/gpui_platform_macos" }
+
+# gpui 0.3.0, crates.io 92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c
+# BASIC-R adds a platform hit test for file drags over overlapping windows
+# and includes scrollable padding when revealing or clipping uniform rows.
+gpui = { path = "vendor/gpui" }
+
+# gpui_platform_apple 0.3.0, crates.io 40c66e5c761edd470af0006b280667165bc660767e4baf1f426eed6315ee7c52
+# BASIC-R changes only build.rs. Keep shader sources unchanged.
+gpui_platform_apple = { path = "vendor/gpui_platform_apple" }

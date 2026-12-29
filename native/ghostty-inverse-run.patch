@@ -1,0 +1,67 @@
+diff --git a/include/ghostty.h b/include/ghostty.h
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1276,6 +1276,7 @@
+                                                            void*);
+ GHOSTTY_API bool ghostty_surface_has_selection(ghostty_surface_t);
+ GHOSTTY_API bool ghostty_surface_read_selection(ghostty_surface_t, ghostty_text_s*);
++GHOSTTY_API bool ghostty_surface_read_inverse_run(ghostty_surface_t, float, float, float, float, ghostty_text_s*);
+ GHOSTTY_API bool ghostty_surface_read_text(ghostty_surface_t,
+                                               ghostty_selection_s,
+                                               ghostty_text_s*);
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -1962,6 +1962,52 @@
+         return readTextLocked(surface, core_sel, result);
+     }
+ 
++    /// Read the first nonblank reversed run touched by a pointer selection
++    /// in a mouse-reporting TUI. No changes to the screen or its selection.
++    export fn ghostty_surface_read_inverse_run(
++        surface: *Surface,
++        x0: f32,
++        y0: f32,
++        x1: f32,
++        y1: f32,
++        result: *Text,
++    ) bool {
++        const core = &surface.core_surface;
++        const a = surface.cursorPosToPixels(.{ .x = x0, .y = y0 }) catch return false;
++        const b = surface.cursorPosToPixels(.{ .x = x1, .y = y1 }) catch return false;
++        core.renderer_state.mutex.lockUncancelable(global.io());
++        defer core.renderer_state.mutex.unlock(global.io());
++        const t = core.renderer_state.terminal;
++        if (t.flags.mouse_event == .none) return false;
++        const screen = t.screens.active;
++        if (screen.selection != null) return false;
++        const start = core.posToViewport(a.x, a.y);
++        const end = core.posToViewport(b.x, b.y);
++        const forward = start.y < end.y or (start.y == end.y and start.x <= end.x);
++        const first = if (forward) start else end;
++        const last = if (forward) end else start;
++        var y = first.y;
++        while (y <= last.y) : (y += 1) {
++            var left = screen.pages.pin(.{ .viewport = .{ .x = 0, .y = y } }) orelse return false;
++            const cells = left.cells(.all);
++            // A drag endpoint may be just beyond the last selected cell.
++            var x: usize = if (y == first.y) first.x -| 1 else 0;
++            const limit = if (y == last.y) @min(cells.len, @as(usize, last.x) + 2) else cells.len;
++            while (x < limit) : (x += 1) {
++                if (!left.style(&cells[x]).flags.inverse or cells[x].codepoint() <= ' ') continue;
++                var lo = x;
++                while (lo > 0 and left.style(&cells[lo - 1]).flags.inverse) lo -= 1;
++                var hi = x;
++                while (hi + 1 < cells.len and left.style(&cells[hi + 1]).flags.inverse) hi += 1;
++                left.x = @intCast(lo);
++                var right = left;
++                right.x = @intCast(hi);
++                return readTextLocked(surface, terminal.Selection.init(left, right, false), result);
++            }
++        }
++        return false;
++    }
++
+     /// Read some arbitrary text from the surface.
+     ///
+     /// This is an expensive operation so it shouldn't be called too

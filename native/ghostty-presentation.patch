@@ -1,0 +1,36 @@
+--- a/src/renderer/metal/IOSurfaceLayer.zig
++++ b/src/renderer/metal/IOSurfaceLayer.zig
+@@ -8,6 +8,13 @@
+ const macos = @import("macos");
+ 
+ const IOSurface = macos.iosurface.IOSurface;
++
++// GPUI runs a nested AppKit event loop. Dispatch to common modes so
++// layer presentation continues even when the main dispatch queue waits.
++extern fn CFRunLoopGetMain() *anyopaque;
++extern fn CFRunLoopPerformBlock(*anyopaque, *const anyopaque, *const anyopaque) void;
++extern fn CFRunLoopWakeUp(*anyopaque) void;
++extern const kCFRunLoopCommonModes: *const anyopaque;
+ 
+ const log = std.log.scoped(.IOSurfaceLayer);
+ 
+@@ -70,14 +77,11 @@
+     if (NSThread.msgSend(bool, "isMainThread", .{})) {
+         setSurfaceCallback(&block);
+     } else {
+-        // NOTE: The block will be copied when we pass it to dispatch_async,
+-        //       and then automatically be deallocated by the objc runtime
+-        //       once it's executed.
+-
+-        macos.dispatch.dispatch_async(
+-            @ptrCast(macos.dispatch.queue.getMain()),
+-            @ptrCast(&block),
+-        );
++        // PerformBlock copies the block, retaining the layer until the
++        // callback has installed or discarded this retained surface.
++        const main_loop = CFRunLoopGetMain();
++        CFRunLoopPerformBlock(main_loop, kCFRunLoopCommonModes, @ptrCast(&block));
++        CFRunLoopWakeUp(main_loop);
+     }
+ }
+ 

@@ -1,0 +1,42 @@
+[package]
+name = "workbench-services"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+workbench-core = { path = "../workbench-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+url = "2"
+libc = "0.2"
+regex = "1"
+shlex = "2"
+tree-sitter = "0.25"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+rusqlite = { version = "0.37", features = ["hooks"] }
+uuid = {version = "1", features = ["v4"]}
+sha2 = "0.11"
+unicode-segmentation = "1"
+roxmltree = "0.21"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSObjCRuntime", "NSLocale", "NSRange", "NSCharacterSet", "NSFileManager", "NSURL", "NSValue", "NSArray", "NSEnumerator", "NSDictionary", "NSError"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSColor", "NSColorSpace", "objc2-core-foundation"] }
+csv = "1.4"
+encoding_rs = "0.8"
+zip = { version = "7.4", default-features = false, features = ["deflate"] }
+calamine = "0.35"
+base64 = "0.23.1"
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+flate2 = "1.1.11"
+
+[[test]]
+name = "git_locale"
+harness = false

@@ -1,0 +1,7 @@
+add all alter analyze and any as asc auto_increment begin between by cascade case check column comment commit
+constraint create cross database default delete delimiter desc distinct drop else end engine escape except exists
+explain false fetch filter for foreign from full generated grant group having if in index inner insert intersect
+into is join key lateral left like limit lock merge modify natural not null nulls offset on only or order outer
+over partition primary procedure recursive references regexp release rename replace restrict returning revoke
+right rollback row rows savepoint schema select set show some table temporary then transaction trigger true
+truncate union unique unlock update use using values view when where window with

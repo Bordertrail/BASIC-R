@@ -1,0 +1,57 @@
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -533,6 +533,8 @@
+   size_t env_var_count;
+   const char* GHOSTTY_NULLABLE initial_input;
+   bool wait_after_command;
++  // Explicit service and Codex processes must not receive login shell input.
++  bool managed_command;
+   ghostty_surface_context_e context;
+ } ghostty_surface_config_s;
+ 
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -497,6 +497,9 @@
+         /// Wait after the command exits
+         wait_after_command: bool = false,
+ 
++        /// The host owns this command and its stdin (services and Codex).
++        managed_command: bool = false,
++
+         /// Context for the new surface
+         context: apprt.surface.NewSurfaceContext = .window,
+     };
+@@ -524,6 +527,7 @@
+         defer config.deinit();
+ 
+         // If we have a working directory from the options then we set it.
++        var accepted_directory = false;
+         if (opts.working_directory) |c_wd| {
+             const wd = std.mem.sliceTo(c_wd, 0);
+             if (wd.len > 0) wd: {
+@@ -555,6 +559,7 @@
+                 var wd_val: configpkg.WorkingDirectory = .{ .path = wd };
+                 if (wd_val.finalize(config.arenaAlloc())) |_| {
+                     config.@"working-directory" = wd_val;
++                    accepted_directory = true;
+                 } else |err| {
+                     log.warn(
+                         "error finalizing working directory config dir={s} err={}",
+@@ -562,6 +567,17 @@
+                     );
+                 }
+             }
++        }
++
++        // An initial-command takes precedence even over an explicit command
++        // on the first surface. Never use it, replay shell startup input, or
++        // fall back to an unrelated directory for a host-managed process.
++        if (opts.managed_command) {
++            if (!accepted_directory) return error.InvalidManagedDirectory;
++            if (opts.command == null or opts.command.?[0] == 0 or
++                opts.initial_input != null) return error.InvalidManagedCommand;
++            config.@"initial-command" = null;
++            config.input = .{};
+         }
+ 
+         // If we have a command from the options then we set it.

@@ -1,0 +1,3 @@
+abs avg cast ceil coalesce concat concat_ws convert count current_date current_timestamp date_add date_format
+date_trunc dense_rank extract floor greatest group_concat ifnull json_extract json_object lag lead least length
+lower lpad max min now nullif rank replace round row_number rpad string_agg substr substring sum trim upper

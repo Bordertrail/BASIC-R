@@ -1,0 +1,63 @@
+diff --git a/include/ghostty.h b/include/ghostty.h
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1204,6 +1204,7 @@
+ GHOSTTY_API void ghostty_app_keyboard_changed(ghostty_app_t);
+ GHOSTTY_API void ghostty_app_open_config(ghostty_app_t);
+ GHOSTTY_API void ghostty_app_update_config(ghostty_app_t, ghostty_config_t);
++GHOSTTY_API void ghostty_app_update_config_scheme(ghostty_app_t, ghostty_config_t, ghostty_color_scheme_e);
+ GHOSTTY_API bool ghostty_app_needs_confirm_quit(ghostty_app_t);
+ GHOSTTY_API bool ghostty_app_has_global_keybinds(ghostty_app_t);
+ GHOSTTY_API void ghostty_app_set_color_scheme(ghostty_app_t, ghostty_color_scheme_e);
+diff --git a/src/Surface.zig b/src/Surface.zig
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -708,6 +708,9 @@
+ 
+         // Termio.init takes ownership of the config only on success.
+         var io_config = try termio.Termio.DerivedConfig.init(alloc, config);
++        // A single-theme configuration may not need conditional replay.
++        // CSI ? 996 n still reports the actual surface scheme.
++        io_config.conditional_state = self.config_conditional_state;
+         errdefer io_config.deinit();
+ 
+         try termio.Termio.init(&self.io, alloc, .{
+@@ -1877,6 +1880,7 @@
+     var termio_config_ptr = try self.alloc.create(termio.Termio.DerivedConfig);
+     errdefer self.alloc.destroy(termio_config_ptr);
+     termio_config_ptr.* = try termio.Termio.DerivedConfig.init(self.alloc, config);
++    termio_config_ptr.conditional_state = self.config_conditional_state;
+     errdefer termio_config_ptr.deinit();
+ 
+     _ = self.renderer_thread.mailbox.push(global.io(), renderer_message, .{ .forever = {} });
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -1833,6 +1833,27 @@
+         };
+     }
+ 
++    /// The host already has a finalized configuration. Set the new scheme
++    /// before replaying it once on all live surfaces, including parked ones.
++    /// Termio.changeConfig sends mode 2031 after applying the new colors.
++    /// Calling colorSchemeCallback first would report the previous scheme.
++    export fn ghostty_app_update_config_scheme(
++        v: *App,
++        config: *const Config,
++        scheme_raw: c_int,
++    ) void {
++        const scheme = std.enums.fromInt(apprt.ColorScheme, scheme_raw) orelse return;
++        const theme: configpkg.ConditionalState.Theme = switch (scheme) {
++            .light => .light,
++            .dark => .dark,
++        };
++        v.core_app.config_conditional_state.theme = theme;
++        for (v.core_app.surfaces.items) |surface| {
++            surface.core().config_conditional_state.theme = theme;
++        }
++        ghostty_app_update_config(v, config);
++    }
++
+     /// Returns true if the app needs to confirm quitting.
+     export fn ghostty_app_needs_confirm_quit(v: *App) bool {
+         return v.core_app.needsConfirmQuit();

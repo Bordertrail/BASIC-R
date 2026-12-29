@@ -1,0 +1,704 @@
+use std::time::{Duration, Instant};
+use std::{
+    io,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+};
+use workbench_services::codex::History;
+use workbench_services::workspace::{BrowserState, Store, TerminalTab, ViewState};
+
+pub(super) struct SessionProbe {
+    pub tab: usize,
+    pub process: [u64; 3],
+    pub directory: PathBuf,
+    pub footer: Option<String>,
+}
+impl SessionProbe {
+    pub fn accepts(&self, observed: &Self, id: &str) -> bool {
+        self.tab == observed.tab
+            && self.process == observed.process
+            && self.directory == observed.directory
+            && self.footer.as_deref().is_none_or(|visible| visible == id)
+            && observed
+                .footer
+                .as_deref()
+                .is_none_or(|visible| visible == id)
+    }
+    pub fn identify(&self, history: &History, deadline: Option<Instant>) -> Option<String> {
+        let id = history.identify_before(
+            &self.directory,
+            self.process,
+            self.footer.as_deref(),
+            deadline,
+        )?;
+        if self.footer.as_ref().is_some_and(|value| value != &id) {
+            return None;
+        }
+        Some(id)
+    }
+}
+
+/// Apply a single observation batch after retired sessions have been
+/// released. A live or closing tab must never win a tie by iteration order.
+pub(super) fn update_saved_ids(
+    tabs: &mut [TerminalTab],
+    probes: &[SessionProbe],
+    mut lookup: impl FnMut(&SessionProbe) -> Option<String>,
+) -> bool {
+    let mut matches = Vec::new();
+    let mut counts = std::collections::HashMap::new();
+    let reserved = tabs
+        .iter()
+        .filter_map(|t| t.session.as_deref())
+        .collect::<std::collections::HashSet<_>>();
+    for p in probes {
+        let Some(i) = tabs.iter().position(|t| {
+            t.codex && t.session.is_none() && t.id == p.tab && t.directory == p.directory
+        }) else {
+            continue;
+        };
+        let Some(id) = lookup(p).and_then(|v| workbench_services::codex::normalize(&v)) else {
+            continue;
+        };
+        if reserved.contains(id.as_str()) || p.footer.as_ref().is_some_and(|visible| visible != &id)
+        {
+            continue;
+        }
+        *counts.entry(id.clone()).or_insert(0usize) += 1;
+        matches.push((i, id));
+    }
+    let mut changed = false;
+    for (i, id) in matches {
+        if counts[&id] == 1 {
+            tabs[i].session = Some(id);
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub struct Startup {
+    pub commands: [String; 2],
+    pub folder: workbench_services::configuration::ProjectFolder,
+}
+
+pub struct Session {
+    pub root: PathBuf,
+    pub state: ViewState,
+    pub browser: BrowserState,
+    pub notice: String,
+    pub primary: Primary,
+    // One-shot commands from the picker. Never serialize or replay on restoration.
+    pub start_services: Option<Startup>,
+    pub settings: Option<Store>,
+    known: bool,
+    // prepare() normalizes the in-memory launch plan before a window exists.
+    // It is not a disk checkpoint until the window actually saves its layout.
+    pending_launch_layout: bool,
+    writer: Option<Writer>,
+}
+
+enum Write {
+    Layout(ViewState),
+    Browser(Box<BrowserState>, Vec<SessionProbe>),
+    Opened,
+}
+
+struct Writer {
+    tx: Option<Sender<Write>>,
+    errors: Receiver<String>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        // Flush the last completed gesture before the final window exits.
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Session {
+    pub fn open(
+        explicit: Option<PathBuf>,
+        fallback: PathBuf,
+        store: Option<Store>,
+    ) -> io::Result<Self> {
+        let mut notice = String::new();
+        let candidate = match (explicit, &store) {
+            (Some(path), _) => path,
+            (None, Some(store)) => store
+                .last_available()
+                .unwrap_or_else(|e| {
+                    notice = format!("无法恢复最近项目：{e}");
+                    None
+                })
+                .unwrap_or(fallback),
+            _ => fallback,
+        };
+        let root = candidate.canonicalize()?;
+        if !root.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "请选择项目目录",
+            ));
+        }
+        let mut session = Self {
+            root,
+            state: ViewState::default(),
+            browser: BrowserState {
+                service: Some(0),
+                ..Default::default()
+            },
+            notice,
+            writer: None,
+            primary: Primary::Saved,
+            start_services: None,
+            settings: store.clone(),
+            known: false,
+            pending_launch_layout: false,
+        };
+        if let Some(store) = store {
+            match store.state(&session.root) {
+                // The previous format persisted terminal-only mode. BASIC
+                // reopens the last visible Files/Git panel at its saved ratio.
+                Ok(state) => {
+                    session.state = ViewState {
+                        collapsed: false,
+                        ..state
+                    }
+                }
+                Err(e) => {
+                    session.notice = format!("无法读取布局，保留原始记录：{e}");
+                    return Ok(session);
+                }
+            }
+            let saved = store.saved_browser(&session.root)?;
+            session.known = saved.is_some() || store.recent()?.contains(&session.root);
+            if let Some(saved) = saved {
+                session.browser = saved;
+            }
+            let path = session.root.clone();
+            let (tx, rx) = mpsc::channel();
+            let (errors_tx, errors) = mpsc::channel();
+            let worker = thread::Builder::new()
+                .name("workspace-state".into())
+                .spawn(move || {
+                    let report = |e: io::Error| {
+                        log::warn!("workspace state: {e}");
+                        let _ = errors_tx.send(format!("工作区记录未保存：{e}"));
+                    };
+                    while let Ok(first) = rx.recv() {
+                        let mut layout = None;
+                        let mut browser = None;
+                        let mut opened = false;
+                        for update in std::iter::once(first).chain(rx.try_iter()) {
+                            match update {
+                                Write::Browser(state, probes) => browser = Some((state, probes)),
+                                Write::Layout(state) => layout = Some(state),
+                                Write::Opened => opened = true,
+                            }
+                        }
+                        if let Some(state) = layout
+                            && let Err(e) = store.save(&path, state)
+                        {
+                            report(e);
+                        }
+                        if let Some((mut state, probes)) = browser {
+                            if !probes.is_empty()
+                                && let Some(history) = History::configured()
+                            {
+                                // Share one shutdown budget across all tabs. Never
+                                // assign an unverified ID just to fill the layout.
+                                let deadline = Instant::now() + Duration::from_millis(300);
+                                update_saved_ids(&mut state.terminals, &probes, |p| {
+                                    p.identify(&history, Some(deadline))
+                                });
+                            }
+                            if let Err(e) = store.save_browser(&path, *state) {
+                                report(e);
+                            }
+                        }
+                        if opened && let Err(e) = store.record(&path) {
+                            report(e);
+                        }
+                    }
+                })?;
+            session.writer = Some(Writer {
+                tx: Some(tx),
+                errors,
+                worker: Some(worker),
+            });
+        }
+        Ok(session)
+    }
+
+    pub fn save_browser(&mut self, state: BrowserState) {
+        if self.pending_launch_layout || self.browser != state {
+            self.pending_launch_layout = false;
+            if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
+                let _ = tx.send(Write::Browser(Box::new(state.clone()), Vec::new()));
+            }
+            self.browser = state;
+        }
+    }
+
+    pub fn save_closing_tabs(
+        &mut self,
+        tabs: Vec<TerminalTab>,
+        selected: usize,
+        probes: Vec<SessionProbe>,
+    ) {
+        if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref())
+            && (self.pending_launch_layout
+                || !probes.is_empty()
+                || tabs != self.browser.terminals
+                || selected != self.browser.terminal)
+        {
+            self.pending_launch_layout = false;
+            self.browser.terminals = tabs;
+            self.browser.terminal = selected;
+            let _ = tx.send(Write::Browser(Box::new(self.browser.clone()), probes));
+        }
+    }
+
+    // When there is no application-level catalog, only register a session
+    // once a window has actually been constructed for it.
+    pub fn record_opened(&self) {
+        if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
+            let _ = tx.send(Write::Opened);
+        }
+    }
+
+    pub fn save(&mut self, state: ViewState) {
+        if self.state != state {
+            self.state = state;
+            if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
+                let _ = tx.send(Write::Layout(state));
+            }
+        }
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.writer.as_ref()?.errors.try_recv().ok()
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum Primary {
+    #[default]
+    Saved,
+    New,
+    Last,
+}
+
+impl Session {
+    pub fn prepare(mut self, interactive: bool, resume: Option<bool>) -> Self {
+        if interactive {
+            let history = workbench_services::codex::History::configured();
+            let before = self.browser.terminals.clone();
+            let selected = self.browser.terminal;
+            self.primary = plan(
+                &mut self.browser,
+                &self.root,
+                resume.unwrap_or(self.known),
+                |path, skip| history.as_ref()?.latest(path, skip),
+            );
+            self.pending_launch_layout |=
+                before != self.browser.terminals || selected != self.browser.terminal;
+        }
+        self
+    }
+}
+
+fn plan(
+    browser: &mut BrowserState,
+    root: &std::path::Path,
+    resume: bool,
+    latest: impl Fn(&std::path::Path, &[String]) -> Option<String>,
+) -> Primary {
+    use workbench_services::workspace::TerminalTab;
+    if !resume {
+        browser.terminals.clear();
+        browser.terminal = 0;
+    }
+    if browser.terminals.is_empty() {
+        let session = if resume { latest(root, &[]) } else { None };
+        let launch = if !resume {
+            Primary::New
+        } else if session.is_none() {
+            Primary::Last
+        } else {
+            Primary::Saved
+        };
+        browser.terminals.push(TerminalTab {
+            directory: root.to_owned(),
+            codex: true,
+            session,
+            ..Default::default()
+        });
+        return launch;
+    }
+    let mut reserved = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    browser.terminals.retain(|t| seen.insert(t.id));
+    for t in &mut browser.terminals {
+        if !t.directory.is_dir() {
+            // A saved exact session is independent of the directory fallback.
+            // Keep it reserved so another unassigned tab cannot claim it.
+            t.directory = root.to_owned();
+        }
+        t.session = t
+            .session
+            .as_deref()
+            .and_then(workbench_services::codex::normalize)
+            .filter(|id| !reserved.contains(id));
+        if let Some(id) = t.session.as_ref() {
+            reserved.push(id.clone())
+        }
+    }
+    let mut missing = browser
+        .terminals
+        .iter_mut()
+        .filter(|t| t.codex && t.session.is_none());
+    if let Some(primary) = missing.next()
+        && primary.id == 0
+        && missing.next().is_none()
+    {
+        primary.session = latest(&primary.directory, &reserved).filter(|id| !reserved.contains(id));
+    }
+    Primary::Saved
+}
+
+#[test]
+fn primary_session_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut state = BrowserState::default();
+    let a = "fdd5e587-9a23-4dad-97be-5ff593ba6454";
+    let b = "b1343981-0ce0-42df-8bbd-d316a9809a7d";
+    assert_eq!(plan(&mut state, root, true, |_, _| None), Primary::Last);
+    let mut other = state.terminals[0].clone();
+    other.id = 1;
+    state.terminals.push(other);
+    assert_eq!(
+        plan(&mut state, root, true, |_, _| panic!("ambiguous")),
+        Primary::Saved
+    );
+    state.terminals[1].session = Some(a.to_uppercase());
+    plan(&mut state, root, true, |dir, skip| {
+        assert_eq!(dir, root);
+        assert_eq!(skip, &[a]);
+        Some(b.to_owned())
+    });
+    assert_eq!(state.terminals[0].session.as_deref(), Some(b));
+    assert_eq!(
+        plan(&mut state, root, false, |_, _| panic!("new")),
+        Primary::New
+    );
+    assert_eq!(state.terminals.len(), 1);
+    assert!(state.terminals[0].session.is_none());
+    state.terminals[0].codex = false;
+    plan(&mut state, root, true, |_, _| panic!("saved shell"));
+    assert!(!state.terminals[0].codex)
+}
+#[test]
+fn unavailable_directory_keeps_exact_session_reserved() {
+    let root = tempfile::tempdir().unwrap();
+    let id = "fdd5e587-9a23-4dad-97be-5ff593ba6454";
+    let mut state = BrowserState::default();
+    plan(&mut state, root.path(), false, |_, _| unreachable!());
+    let mut other = state.terminals[0].clone();
+    other.directory = root.path().join("已移动");
+    other.id = 1;
+    other.session = Some(id.to_uppercase());
+    state.terminals.push(other);
+    plan(&mut state, root.path(), true, |path, blocked| {
+        assert_eq!(path, root.path());
+        assert_eq!(blocked, &[id]);
+        Some(id.into())
+    });
+    assert!(state.terminals[0].session.is_none());
+    assert_eq!(state.terminals[1].directory, root.path());
+    assert_eq!(state.terminals[1].session.as_deref(), Some(id));
+    state.terminals.remove(0);
+    state.terminals[0].id = 0;
+    plan(&mut state, root.path(), true, |_, _| {
+        panic!("must keep exact ID")
+    });
+    assert_eq!(state.terminals[0].session.as_deref(), Some(id));
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workbench_core::Layout;
+
+    #[test]
+    fn direct_open_accepts_recent_or_saved_but_not_unrelated_projects() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let store = Store::new(base.join("preferences"));
+        let root = base.join("项目");
+        std::fs::create_dir(&root)?;
+        let known = || -> io::Result<bool> {
+            Ok(Session::open(Some(root.clone()), base.clone(), Some(store.clone()))?.known)
+        };
+        store.record(&base)?;
+        assert!(!known()?);
+        store.record(&root)?;
+        assert!(known()?);
+        store.forget(&root)?;
+        assert!(!known()?);
+        store.save_browser(&root, BrowserState::default())?;
+        assert!(known()?);
+        Ok(())
+    }
+    #[test]
+    fn live_and_closing_probes_reject_stale_results_and_allow_reordering() {
+        let ids = [
+            "11234567-89ab-cdef-0123-456789abcdef",
+            "21234567-89ab-cdef-0123-456789abcdef",
+        ];
+        let dir = PathBuf::from("/项目");
+        let mut tabs = [1, 0].map(|id| TerminalTab {
+            id,
+            directory: dir.clone(),
+            codex: true,
+            session: None,
+        });
+        let probe = |tab: usize| SessionProbe {
+            tab,
+            directory: dir.clone(),
+            process: [tab as u64 + 101, 40, 9],
+            footer: Some(ids[tab].to_string()),
+        };
+        let query = [probe(0), probe(1)];
+        let mut now = [probe(1), probe(0)];
+        let lookup = |current: &SessionProbe| {
+            let matched = &query[current.tab];
+            let id = ids[current.tab];
+            matched.accepts(current, id).then(|| id.to_string())
+        };
+        now[0].process[2] += 1;
+        now[1].directory.push("新目录");
+        assert!(!query[0].accepts(&now[1], ids[0]));
+        assert!(!update_saved_ids(&mut tabs, &now, lookup));
+        now[0] = probe(1);
+        now[0].footer = Some(ids[0].into());
+        now[1] = probe(0);
+        now[1].tab = 1;
+        assert!(!update_saved_ids(&mut tabs, &now, lookup));
+        now = [probe(1), probe(0)];
+        now[1].footer = None;
+        assert!(update_saved_ids(&mut tabs, &now, lookup));
+        assert!(!update_saved_ids(&mut tabs, &now, |_| panic!(
+            "reserved tab queried"
+        )));
+        for t in &tabs {
+            assert_eq!(t.session.as_deref(), Some(ids[t.id]));
+        }
+        for t in &mut tabs {
+            t.session = None;
+        }
+        now[0].footer = None;
+        assert!(!update_saved_ids(&mut tabs, &now, |_| Some(ids[0].into())));
+        assert!(tabs.iter().all(|t| t.session.is_none()));
+        assert!(update_saved_ids(&mut tabs, &now, |p| Some(
+            ids[1 - p.tab].into()
+        )));
+        assert!(
+            tabs.iter()
+                .all(|t| t.session.as_deref() == Some(ids[1 - t.id]))
+        );
+    }
+    #[test]
+    fn closing_ids_require_matching_tab_and_unique_evidence() {
+        let root = PathBuf::from("/tmp/项目");
+        let id = |n| format!("b562d52c-c441-48be-820d-{n:012}");
+        let mut snapshot = BrowserState {
+            terminal: 9,
+            terminals: [9, 4, 0, 3, 5, 6, 7, 8, 2, 11]
+                .into_iter()
+                .map(|n| TerminalTab {
+                    id: n,
+                    directory: root.clone(),
+                    codex: n != 6,
+                    session: (n == 0).then(|| id(0)),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let jobs: Vec<_> = [2, 4, 3, 9, 6, 7, 8, 5, 10, 11]
+            .into_iter()
+            .map(|n| SessionProbe {
+                tab: n,
+                directory: if n == 4 {
+                    root.join("已移动")
+                } else {
+                    root.clone()
+                },
+                process: [n as u64 + 123, 4, 5],
+                footer: match n {
+                    8 => Some(id(1)),
+                    9 => Some(id(9)),
+                    _ => None,
+                },
+            })
+            .collect();
+        update_saved_ids(&mut snapshot.terminals, &jobs, |job| match job.tab {
+            3 | 5 => Some(id(3)), // Ambiguous evidence across two tabs.
+            2 => None,            // Expired deadline.
+            7 => Some(id(0)),     // Reserved even though the tab was reordered.
+            11 => Some("invalid".into()),
+            4 | 6 | 10 => panic!("no metadata query for absent or mismatched tabs"),
+            n => Some(id(n)),
+        });
+        for tab in &snapshot.terminals {
+            assert_eq!(tab.session, matches!(tab.id, 0 | 9).then(|| id(tab.id)));
+        }
+        assert_eq!(snapshot.terminal, 9);
+    }
+    #[test]
+    fn closing_before_the_first_turn_persists_the_normalized_launch_layout() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let store = Store::new(root.join("独立状态"));
+        let id = "316fd32c-62a8-47ed-b81b-c0d69f9ef233";
+        let old = BrowserState {
+            terminals: vec![TerminalTab {
+                id: 7,
+                directory: root.join("已移除"),
+                codex: true,
+                session: Some(id.to_uppercase()),
+            }],
+            terminal: 7,
+            ..Default::default()
+        };
+        for early in [false, true] {
+            store.save_browser(&root, old.clone())?;
+            let mut s = Session::open(Some(root.clone()), PathBuf::new(), Some(store.clone()))?
+                .prepare(true, None);
+            assert_eq!(s.browser.terminals[0].directory, root);
+            assert_eq!(s.browser.terminals[0].session.as_deref(), Some(id));
+            assert_eq!(store.browser(&root)?, old);
+            let expected = s.browser.clone();
+            if early {
+                s.save_closing_tabs(expected.terminals.clone(), 7, vec![]);
+            } else {
+                s.save_browser(expected.clone());
+            }
+            assert!(!s.pending_launch_layout);
+            drop(s);
+            assert_eq!(store.browser(&root)?, expected);
+        }
+        Ok(())
+    }
+    #[test]
+    fn final_layout_survives_pending_browser_restore_and_writer_coalescing() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let store = Store::new(root.join("independent-state"));
+        let original = BrowserState {
+            opened: Some("原文件.md".into()),
+            start: Some(14),
+            end: Some(20),
+            ..Default::default()
+        };
+        store.save_browser(&root, original.clone())?;
+        let tabs = vec![
+            TerminalTab {
+                id: 8,
+                directory: root.clone(),
+                codex: true,
+                session: Some("316fd32c-62a8-47ed-b81b-c0d69f9ef233".into()),
+            },
+            TerminalTab {
+                directory: root.clone(),
+                ..Default::default()
+            },
+        ];
+        {
+            let mut session =
+                Session::open(Some(root.clone()), PathBuf::new(), Some(store.clone()))?;
+            let mut next = original.clone();
+            for n in 0..16 {
+                next.scroll_y = Some(n as f64);
+                session.save_browser(next.clone());
+            }
+            session.save_closing_tabs(tabs.clone(), 8, vec![]);
+        }
+        let restored = store.saved_browser(&root)?.unwrap();
+        assert_eq!(restored.terminal, 8);
+        assert_eq!(restored.terminals, tabs);
+        assert_eq!(restored.opened, original.opened);
+        assert_eq!(
+            (restored.start, restored.end, restored.scroll_y),
+            (Some(14), Some(20), Some(15.))
+        );
+        Ok(())
+    }
+    #[test]
+    fn terminal_only_is_temporary_for_both_project_panes() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let store = Store::new(base.join("prefs"));
+        for git_visible in [false, true] {
+            store.save(
+                &base,
+                ViewState {
+                    layout: Layout::restored(0.4, 0.58),
+                    collapsed: true,
+                },
+            )?;
+            store.save_browser(
+                &base,
+                BrowserState {
+                    git_visible,
+                    ..Default::default()
+                },
+            )?;
+            let session = Session::open(Some(base.clone()), base.clone(), Some(store.clone()))?;
+            assert!(!session.state.collapsed);
+            assert_eq!(session.state.layout, Layout::restored(0.4, 0.58));
+            assert_eq!(session.browser.git_visible, git_visible);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_restores_last_gesture_and_explicit_project_wins() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let one = base.join("项目 一");
+        let two = base.join("项目 二");
+        std::fs::create_dir(&one)?;
+        std::fs::create_dir(&two)?;
+        let open = |arg| Session::open(arg, base.clone(), Some(Store::new(base.join("state"))));
+        let mut s = open(Some(one.clone()))?;
+        s.record_opened();
+        for n in 1..=50 {
+            s.save(ViewState {
+                layout: Layout::restored(n as f32 / 100., 0.7),
+                collapsed: n % 2 == 0,
+            });
+        }
+        let final_state = ViewState {
+            collapsed: false,
+            ..s.state
+        };
+        drop(s);
+        let resumed = open(None)?;
+        assert_eq!(resumed.root, one);
+        assert_eq!(resumed.state, final_state);
+        drop(resumed);
+        let other = open(Some(two.clone()))?;
+        assert_eq!(other.state, ViewState::default());
+        other.record_opened();
+        drop(other);
+        assert_eq!(open(None)?.root, two);
+        Ok(())
+    }
+}

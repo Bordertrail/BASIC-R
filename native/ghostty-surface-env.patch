@@ -1,0 +1,22 @@
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -576,6 +576,9 @@
+         // Apply any environment variables that were requested.
+         if (opts.env_var_count > 0) {
+             const alloc = config.arenaAlloc();
++            // newConfig is a shallow copy. Keep per-surface overrides
++            // independent of the application config and other terminals.
++            config.env = try config.env.clone(alloc);
+             for (opts.env_vars.?[0..opts.env_var_count]) |env_var| {
+                 const key = std.mem.sliceTo(env_var.key, 0);
+                 const value = std.mem.sliceTo(env_var.value, 0);
+@@ -600,7 +603,8 @@
+                 &buf.writer,
+             );
+ 
+-            config.input.list.clearRetainingCapacity();
++            // Do not reuse the application config's input buffer.
++            config.input = .{};
+             try config.input.list.append(
+                 alloc,
+                 .{ .raw = try buf.toOwnedSliceSentinel(0) },

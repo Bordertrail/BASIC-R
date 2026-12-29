@@ -1,0 +1,154 @@
+"""Offline scroll diagnostics. No build, window or live process is needed."""
+import contextlib
+import io
+from subprocess import CompletedProcess, TimeoutExpired
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import startup
+
+
+def fixture():
+    # A 500ms capture gap, with producers still updating, then a 60ms
+    # unchanged terminal region while captures continue every 10ms.
+    for ms in range(0, 31011, 10):
+        t = 60 + ms / 1000
+        yield (f"WBDrive us={ms * 1000} work=10 host={t:.7f} top={ms} row={ms} "
+               f"surface={int(not 3000 < ms < 3200)} visible=1 key=1")
+        if ms > 31000 or 1000 < ms < 1500:
+            continue
+        yield (f"WBScroll t={ms} tree=1 terminal={int(not 5000 < ms < 5060)} "
+               f"pts={t:.7f} display={t:.7f} received={t+.001:.7f} hash_us=100")
+    yield "WBHeartbeat path=gcd sent=63.000 ran=63.050 ms=50"
+    yield "WBHeartbeat path=gcd sent=63.060 ran=63.140 ms=80"
+    yield "WBHeartbeat path=cf sent=63.180 ran=63.280 ms=100"
+    yield "WBEcho result=1"
+
+
+def report(text):
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        startup.scroll_report(text)
+    return output.getvalue()
+
+
+class SearchTests(unittest.TestCase):
+    def log(self):
+        return "".join(f"WBSearch n={i} debounce=101 worker=48 layout=56 visible=65 total=166 display=66 ink=206 key=1 occluded=0\n"
+                       for i in range(101))+"WBSearch result=1\n"
+
+    def test_uses_all_warm_visible_frames(self):
+        out=io.StringIO()
+        with contextlib.redirect_stdout(out):
+            startup.search_report(self.log().replace("visible=65 total=166","visible=400 total=501",1))
+        self.assertIn("Search visible n=100 median=65.000 p95=65.000",out.getvalue())
+
+    def test_rejects_missing_blank_out_of_order_or_slow_frames(self):
+        for old,new in (("n=5 ","n=4 "),("ink=206","ink=1"),("total=166","total=7"),
+                        ("visible=65 total=166","visible=310 total=411"),("result=1","result=-1"),
+                        ("result=1","result=-1\nWBSearch result=1"),
+                        ("worker=48","worker=59"),("visible=65","visible=nan")):
+            with self.subTest(old=old),self.assertRaises(RuntimeError),contextlib.redirect_stdout(io.StringIO()):
+                startup.search_report(self.log().replace(old,new))
+
+
+class ScrollTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.log = "\n".join(fixture())
+
+    def test_capture_and_producer_stalls_stay_separate(self):
+        output = report(self.log)
+        self.assertIn("scroll tree n=2951 median=10.000 p95=10.000 max=500.000 over20=1", output)
+        self.assertIn("scroll terminal n=2946 median=10.000 p95=10.000 max=500.000 over20=2", output)
+        self.assertIn("stall tree start_ms=1000.000 end_ms=1500.000 gap_ms=500.000 capture=1 drive=50", output)
+        self.assertIn("stall terminal start_ms=5000.000 end_ms=5060.000 gap_ms=60.000 capture=6 drive=6", output)
+        self.assertIn("drive_after_last_receive=1", output)
+        self.assertIn("surface gaps over100=1 combined_ms=200.000 coverage=full", output)
+        self.assertIn("gcd_overlap_ms=80.000 cf_overlap_ms=20.000", output)
+        self.assertRegex(output, r"heartbeat gcd n=2 .*surface_gaps_overlap_gt20=1/1")
+        self.assertRegex(output, r"heartbeat cf n=1 .*surface_gaps_overlap_gt20=0/1")
+
+    def test_crossing_edges_and_incomplete_coverage(self):
+        # The first and last stalls crossing the window boundaries must retain
+        # their full duration. A gap of exactly 100ms is outside this count.
+        beats = [dict(path="gcd", sent=60 + start / 1000, ran=60 + end / 1000, ms=end-start)
+                 for start, end in [(100, 450), (490, 530), (30490, 30550), (30560, 30600)]]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            startup.heartbeat_report(beats, 60, [400, 600, 700, *range(800, 30401, 100), 30600])
+        self.assertIn("over100=2 combined_ms=400.000 coverage=full", out.getvalue())
+        self.assertIn("heartbeat gcd n=2 median=50.000 p95=60.000 max=60.000", out.getvalue())
+        self.assertIn("surface_gaps_overlap_gt20=2/2 raw_n=4 raw_max=350.000", out.getvalue())
+        self.assertIn("heartbeat cf unavailable", out.getvalue())
+        self.assertIn("coverage=incomplete", report(self.log.replace("surface=1", "surface=0")))
+
+    def test_divider_drag_requires_host_and_native_movement(self):
+        trace = "WBDrag axis=height amplitude=40\n" + self.log.replace(" row=", " height=")
+        output = report(trace)
+        self.assertIn("drag divider n=2951", output)
+        self.assertIn("drag terminal n=2946", output)
+        self.assertIn("sample terminal-height", output)
+        with self.assertRaises(RuntimeError):
+            report(trace.replace(" height=", " height=500 row="))
+
+    def test_invalid_measurements_fail_closed(self):
+        for original, replacement in [
+            ("WBEcho result=1", "WBEcho result=10"),
+            ("WBScroll t=31000", "WBScroll t=30100"),
+            ("WBScroll t=1000", "WBScroll t=990"),
+            ("tree=1", "tree=0"),
+            ("ms=50", "ms=1"),
+            ("ms=80", "ms=nan"),
+            ("sent=63.060 ran=63.140", "sent=63.040 ran=63.120"),
+        ]:
+            with self.subTest(replacement=replacement), self.assertRaises(RuntimeError):
+                report(self.log.replace(original, replacement))
+
+    def test_failure_tail_does_not_duplicate_samples_or_hide_failure(self):
+        duplicate = "\n1 failure " + self.log[-2400:]
+        with self.assertRaisesRegex(RuntimeError, "Recorded run failed"):
+            report(self.log + duplicate)
+        partial = "\n".join(line for line in self.log.splitlines()
+                            if not line.startswith("WBDrive") or float(line.split("host=")[1].split()[0]) <= 78)
+        with self.assertRaisesRegex(RuntimeError, "Incomplete scroll drive .*last_ms=18000.000"):
+            report(partial + duplicate)
+
+    def test_failed_process_keeps_one_timeline_and_the_exit_code(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            result = CompletedProcess([], -9, stdout=self.log)
+            with (contextlib.redirect_stdout(io.StringIO()) as out,
+                  patch.object(startup.subprocess, "run", return_value=result),
+                  self.assertRaisesRegex(RuntimeError, "returncode=-9 .*released=False")):
+                startup.launch("unused", root, root / "home", False, "full")
+            self.assertEqual(self.log, out.getvalue())
+
+    def test_timeout_preserves_partial_capture_and_still_fails(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            timeout = TimeoutExpired([], 60, output=b"WBScroll t=9.1 tree=1 terminal=0")
+            with (contextlib.redirect_stdout(io.StringIO()) as out,
+                  patch.object(startup.subprocess, "run", side_effect=timeout),
+                  self.assertRaises(TimeoutExpired)):
+                startup.launch("unused", root, root / "home", False, "full")
+            self.assertEqual(timeout.stdout.decode(), out.getvalue().strip())
+
+    def test_old_logs_and_offline_cli(self):
+        old = "\n".join(s.split(" pts=")[0] for s in self.log.splitlines()
+                        if s.startswith(("WBScroll ", "WBEcho ")))
+        with TemporaryDirectory() as folder:
+            log = Path(folder) / "frames.times"
+            log.write_text(old)
+            with (patch.object(sys, "argv", ["startup.py", "--analyze-scroll", str(log)]),
+                  patch.object(startup.subprocess, "run") as launch,
+                  contextlib.redirect_stdout(io.StringIO()) as out):
+                startup.main()
+                launch.assert_not_called()
+            self.assertIn("gaps terminal without_intermediate_capture=1", out.getvalue())
+            self.assertNotIn("heartbeat", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

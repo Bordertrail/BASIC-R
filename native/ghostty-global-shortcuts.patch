@@ -1,0 +1,46 @@
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1183,6 +1183,8 @@
+ GHOSTTY_API ghostty_input_trigger_s ghostty_config_trigger(ghostty_config_t,
+                                                               const char*,
+                                                               uintptr_t);
++// Enumerate only explicitly global, concrete shortcuts from a finalized config.
++GHOSTTY_API void ghostty_config_global_shortcuts(ghostty_config_t, void (*)(ghostty_input_trigger_s, uint32_t));
+ GHOSTTY_API bool ghostty_config_key_is_binding(ghostty_config_t, ghostty_input_key_s);
+ GHOSTTY_API uint32_t ghostty_config_diagnostics_count(ghostty_config_t);
+ GHOSTTY_API ghostty_diagnostic_s ghostty_config_get_diagnostic(ghostty_config_t, uint32_t);
+--- a/src/config/CApi.zig
++++ b/src/config/CApi.zig
+@@ -118,6 +118,32 @@
+     return c_get.get(self, key, ptr);
+ }
+ 
++// Export configured global triggers without requiring a system-wide event tap.
++// The receiver borrows no pointers and must not mutate the configuration.
++export fn ghostty_config_global_shortcuts(
++    self: *const Config,
++    receive: *const fn (inputpkg.Binding.Trigger.C, u32) callconv(.c) void,
++) void {
++    var iter = self.keybind.set.bindings.iterator();
++    while (iter.next()) |entry| {
++        const enabled = switch (entry.value_ptr.*) {
++            .leader => false,
++            inline .leaf, .leaf_chained => |leaf| leaf.flags.global,
++        };
++        if (!enabled) continue;
++        const trigger = entry.key_ptr.*;
++        const native: u32 = switch (trigger.key) {
++            .physical => |physical| for (inputpkg.keycodes.entries) |code| {
++                if (code.key == physical and physical != .unidentified and code.native < 256)
++                    break code.native;
++            } else continue,
++            .unicode => 0,
++            .catch_all => continue,
++        };
++        receive(trigger.cval(), native);
++    }
++}
++
+ export fn ghostty_config_trigger(
+     self: *Config,
+     str: [*]const u8,

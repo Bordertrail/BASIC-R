@@ -1,0 +1,225 @@
+diff --git a/include/ghostty.h b/include/ghostty.h
+index 439195c75..dd898c8e2 100644
+--- a/include/ghostty.h
++++ b/include/ghostty.h
+@@ -1175,6 +1175,9 @@ GHOSTTY_API void ghostty_config_load_cli_args(ghostty_config_t);
+ GHOSTTY_API void ghostty_config_load_file(ghostty_config_t, const char*);
+ GHOSTTY_API void ghostty_config_load_default_files(ghostty_config_t);
+ GHOSTTY_API void ghostty_config_load_recursive_files(ghostty_config_t);
++// Set the application-selected background before finalizing the config.
++GHOSTTY_API void ghostty_config_set_window_background(ghostty_config_t, ghostty_config_color_s);
++GHOSTTY_API bool ghostty_config_set_terminal_font(ghostty_config_t, const char* GHOSTTY_NULLABLE, float);
+ GHOSTTY_API void ghostty_config_finalize(ghostty_config_t);
+ GHOSTTY_API bool ghostty_config_get(ghostty_config_t, void*, const char*, uintptr_t);
+ GHOSTTY_API ghostty_input_trigger_s ghostty_config_trigger(ghostty_config_t,
+@@ -1229,6 +1232,7 @@ GHOSTTY_API bool ghostty_surface_key_is_binding(ghostty_surface_t,
+                                                    ghostty_binding_flags_e* GHOSTTY_NULLABLE);
+ GHOSTTY_API void ghostty_surface_text(ghostty_surface_t, const char*, uintptr_t);
+ GHOSTTY_API void ghostty_surface_paste_text(ghostty_surface_t, const char*, uintptr_t);
++GHOSTTY_API bool ghostty_surface_try_paste_text(ghostty_surface_t, const char*, uintptr_t);
+ GHOSTTY_API void ghostty_surface_preedit(ghostty_surface_t, const char* GHOSTTY_NULLABLE, uintptr_t);
+ GHOSTTY_API bool ghostty_surface_mouse_captured(ghostty_surface_t);
+ GHOSTTY_API bool ghostty_surface_mouse_button(ghostty_surface_t,
+diff --git a/src/Surface.zig b/src/Surface.zig
+index 7f7b1df88..0d869752a 100644
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -305,6 +305,7 @@ const DerivedConfig = struct {
+ 
+     /// For docs for these, see the associated config they are derived from.
+     original_font_size: f32,
++    appearance_font_size: ?f32,
+     keybind: configpkg.Keybinds,
+     abnormal_command_exit_runtime_ms: u32,
+     clipboard_read: configpkg.ClipboardAccess,
+@@ -386,6 +387,7 @@ const DerivedConfig = struct {
+ 
+         return .{
+             .original_font_size = config.@"font-size",
++            .appearance_font_size = config._terminal_font_size,
+             .keybind = try config.keybind.clone(alloc),
+             .abnormal_command_exit_runtime_ms = config.@"abnormal-command-exit-runtime",
+             .clipboard_read = config.@"clipboard-read",
+@@ -1827,6 +1829,7 @@ pub fn updateConfig(
+         log.err("error updating configuration err={}", .{err});
+         return;
+     };
++    if (self.config.appearance_font_size != derived.appearance_font_size) self.font_size_adjusted = false;
+     self.config.deinit();
+     self.config = derived;
+ 
+@@ -6332,12 +6335,16 @@ fn completeClipboardPaste(
+         self.alloc.free(v);
+     };
+ 
++    // Allocate all parts before queuing any, so a failed paste does not
++    // leave a bracketed-paste prefix in the terminal.
++    var messages: [vecs.len]termio.Message = undefined;
++    var count: usize = 0;
++    errdefer for (messages[0..count]) |msg| msg.deinit();
+     for (vecs) |vec| if (vec.len > 0) {
+-        self.queueIo(try termio.Message.writeReq(
+-            self.alloc,
+-            vec,
+-        ), .unlocked);
++        messages[count] = try termio.Message.writeReq(self.alloc, vec);
++        count += 1;
+     };
++    for (messages[0..count]) |msg| self.queueIo(msg, .unlocked);
+ }
+ 
+ /// Send a Kitty clipboard-protocol paste event when mode 5522 is enabled.
+diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
+index 548169bc1..7199e7ffc 100644
+--- a/src/apprt/embedded.zig
++++ b/src/apprt/embedded.zig
+@@ -2128,6 +2128,24 @@ pub const CAPI = struct {
+         surface.pasteText(ptr[0..len :0]);
+     }
+ 
++    /// Queue a text paste only if the surface accepts it without a prompt.
++    /// Returns whether the paste was queued, before the child processes it.
++    export fn ghostty_surface_try_paste_text(
++        surface: *Surface,
++        ptr: [*]const u8,
++        len: usize,
++    ) bool {
++        const core = &surface.core_surface;
++        if (len == 0 or core.readonly or core.child_exited) return false;
++        core.completeClipboardRequest(.{ .paste = .standard }, .{
++            .contents = &.{.{ .mime = "text/plain", .data = ptr[0..len] }},
++        }) catch |err| {
++            log.debug("text paste declined err={}", .{err});
++            return false;
++        };
++        return true;
++    }
++
+     /// Set the preedit text for the surface. This is used for IME
+     /// composition. If the pointer is null or the length is 0, then the
+     /// preedit text is cleared.
+diff --git a/src/config/CApi.zig b/src/config/CApi.zig
+index f69f48ea4..70618cd79 100644
+--- a/src/config/CApi.zig
++++ b/src/config/CApi.zig
+@@ -84,6 +84,23 @@ export fn ghostty_config_load_recursive_files(self: *Config) void {
+     };
+ }
+ 
++/// Set the application-selected window background before finalizing the config.
++export fn ghostty_config_set_window_background(self: *Config, color: Config.Color.C) void {
++    self._window_background_override = .{ .r = color.r, .g = color.g, .b = color.b };
++}
++
++/// Apply an optional UI font family and point size after the configured theme.
++/// Null and zero leave the respective configured values in effect.
++export fn ghostty_config_set_terminal_font(self: *Config, family: ?[*:0]const u8, points: f32) bool {
++    const copy = if (family) |name|
++        self.arenaAlloc().dupeSentinel(u8, std.mem.span(name), 0) catch return false
++    else
++        null;
++    self._terminal_font_family = copy;
++    self._terminal_font_size = if (std.math.isFinite(points) and points > 0) points else null;
++    return true;
++}
++
+ export fn ghostty_config_finalize(self: *Config) void {
+     self.finalize() catch |err| {
+         log.err("error finalizing config err={}", .{err});
+diff --git a/src/config/Config.zig b/src/config/Config.zig
+index 799b4cec2..5d5c46e3b 100644
+--- a/src/config/Config.zig
++++ b/src/config/Config.zig
+@@ -4041,6 +4041,14 @@ _conditional_set: std.EnumSet(conditional.Key) = .{},
+ /// as loadTheme which has more details on why.
+ _replay_steps: std.ArrayList(Replay.Step) = .empty,
+ 
++/// A window background selected in the application UI. It is applied after
++/// the configured theme and carried through conditional config reloads.
++_window_background_override: ?Color = null,
++
++/// Application appearance preferences that take precedence over theme fonts.
++_terminal_font_family: ?[:0]const u8 = null,
++_terminal_font_size: ?f32 = null,
++
+ /// Set to true if Ghostty was executed as xdg-terminal-exec on Linux.
+ @"_xdg-terminal-exec": bool = false,
+ 
+@@ -4781,6 +4789,16 @@ pub fn finalize(self: *Config) !void {
+     // specific variable use sites for more details.
+     const probable_cli = probableCliEnvironment();
+ 
++    if (self._terminal_font_size) |points| self.@"font-size" = points;
++    if (self._terminal_font_family) |family| {
++        inline for (.{ "font-family", "font-family-bold", "font-family-italic", "font-family-bold-italic" }) |field| {
++            const fonts = &@field(self, field).list;
++            if (fonts.items.len == 0 or !std.mem.eql(u8, fonts.items[0], family)) {
++                try fonts.insert(self.arenaAlloc(), 0, family);
++            }
++        }
++    }
++
+     // If we have a font-family set and don't set the others, default
+     // the others to the font family. This way, if someone does
+     // --font-family=foo, then we try to get the stylized versions of
+@@ -4927,6 +4945,16 @@ pub fn finalize(self: *Config) !void {
+ 
+     // Clamp our contrast
+     self.@"minimum-contrast" = @min(21, @max(1, self.@"minimum-contrast"));
++    if (self._window_background_override) |background| {
++        self.background = background;
++        self.@"minimum-contrast" = @max(4.5, self.@"minimum-contrast");
++        const rgb = background.toTerminalRGB();
++        if (rgb.contrast(self.foreground.toTerminalRGB()) < 4.5) {
++            const black: Color = .{ .r = 0, .g = 0, .b = 0 };
++            const white: Color = .{ .r = 255, .g = 255, .b = 255 };
++            self.foreground = if (rgb.contrast(black.toTerminalRGB()) >= rgb.contrast(white.toTerminalRGB())) black else white;
++        }
++    }
+ 
+     // Minimum window size
+     if (self.@"window-width" > 0) self.@"window-width" = @max(10, self.@"window-width");
+@@ -4960,6 +4988,28 @@ pub fn finalize(self: *Config) !void {
+     self.@"key-remap".finalize();
+ }
+ 
++test "window background override survives conditional config replay" {
++    const testing = std.testing;
++    const alloc = testing.allocator;
++    var config = try default(alloc);
++    defer config.deinit();
++    const paper: Color = .{ .r = 245, .g = 242, .b = 233 };
++    config._window_background_override = paper;
++    config.foreground = .{ .r = 255, .g = 255, .b = 255 };
++    try config.finalize();
++    try testing.expectEqual(paper, config.background);
++    try testing.expect(config.foreground.toTerminalRGB().contrast(paper.toTerminalRGB()) >= 4.5);
++    try testing.expectEqual(@as(f64, 4.5), config.@"minimum-contrast");
++    config._conditional_set.insert(.theme);
++
++    var clone_config = try config.clone(alloc);
++    defer clone_config.deinit();
++    var switched = (try clone_config.changeConditionalState(.{ .theme = .dark })).?;
++    defer switched.deinit();
++    try testing.expectEqual(paper, switched.background);
++    try testing.expectEqual(@as(f64, 4.5), switched.@"minimum-contrast");
++}
++
+ /// Callback for src/cli/args.zig to allow us to handle special cases
+ /// like `--help` or `-e`. Returns "false" if the CLI parsing should halt.
+ pub fn parseManuallyHook(
+@@ -5201,7 +5251,14 @@ pub fn cloneEmpty(
+     alloc_gpa: Allocator,
+ ) Allocator.Error!Config {
+     var result = try default(alloc_gpa);
++    errdefer result.deinit();
+     result._conditional_state = self._conditional_state;
++    result._window_background_override = self._window_background_override;
++    result._terminal_font_size = self._terminal_font_size;
++    result._terminal_font_family = if (self._terminal_font_family) |family|
++        try result.arenaAlloc().dupeSentinel(u8, family, 0)
++    else
++        null;
+     return result;
+ }
+ 

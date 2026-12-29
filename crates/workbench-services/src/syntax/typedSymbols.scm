@@ -1,0 +1,6 @@
+(abstract_class_declaration name: (type_identifier) @type)
+(interface_declaration name: (type_identifier) @type)
+(type_alias_declaration name: (type_identifier) @type)
+(enum_declaration name: (_) @type)
+(function_signature name: (identifier) @method)
+(method_signature name: (property_identifier) @method)

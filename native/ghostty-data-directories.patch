@@ -1,0 +1,115 @@
+--- a/src/os/macos.zig
++++ b/src/os/macos.zig
+@@ -1,6 +1,6 @@
+ const std = @import("std");
+ const builtin = @import("builtin");
+-const build_config = @import("../build_config.zig");
++const data_id = "dev.rustworkbench.app";
+ const assert = @import("../quirks.zig").inlineAssert;
+ const objc = @import("objc");
+ const Allocator = std.mem.Allocator;
+@@ -142,7 +142,7 @@
+ 
+     return try std.fs.path.join(
+         alloc,
+-        &.{ base_dir, build_config.bundle_id, sub_path },
++        &.{ base_dir, data_id, sub_path },
+     );
+ }
+ 
+@@ -157,7 +157,7 @@
+         const cache_path = try cacheDir(alloc, "");
+         defer alloc.free(cache_path);
+         try testing.expect(std.mem.indexOf(u8, cache_path, "Caches") != null);
+-        try testing.expect(std.mem.indexOf(u8, cache_path, build_config.bundle_id) != null);
++        try testing.expect(std.mem.indexOf(u8, cache_path, data_id) != null);
+     }
+ 
+     // Test with subdir
+@@ -165,9 +165,9 @@
+         const cache_path = try cacheDir(alloc, "test");
+         defer alloc.free(cache_path);
+         try testing.expect(std.mem.indexOf(u8, cache_path, "Caches") != null);
+-        try testing.expect(std.mem.indexOf(u8, cache_path, build_config.bundle_id) != null);
++        try testing.expect(std.mem.indexOf(u8, cache_path, data_id) != null);
+ 
+-        const bundle_path = try alloc.print("{s}/test", .{build_config.bundle_id});
++        const bundle_path = try alloc.print("{s}/test", .{data_id});
+         defer alloc.free(bundle_path);
+         try testing.expect(std.mem.indexOf(u8, cache_path, bundle_path) != null);
+     }
+--- a/src/config/file_load.zig
++++ b/src/config/file_load.zig
+@@ -16,7 +16,7 @@
+         global.io(),
+         alloc,
+         &environ_map,
+-        .{ .subdir = "ghostty/config.ghostty" },
++        .{ .subdir = "basic-r/config.ghostty" },
+     );
+ }
+ 
+@@ -29,7 +29,7 @@
+         global.io(),
+         alloc,
+         &environ_map,
+-        .{ .subdir = "ghostty/config" },
++        .{ .subdir = "basic-r/config" },
+     );
+ }
+ 
+--- a/src/config/theme.zig
++++ b/src/config/theme.zig
+@@ -29,7 +29,7 @@
+         return switch (self) {
+             .user => user: {
+                 const subdir = std.fs.path.join(arena_alloc, &.{
+-                    "ghostty", "themes",
++                    "basic-r", "themes",
+                 }) catch return error.OutOfMemory;
+ 
+                 break :user internal_os.xdg.config(
+--- a/src/crash/dir.zig
++++ b/src/crash/dir.zig
+@@ -5,7 +5,7 @@
+ /// Returns a Dir for the default directory. The Dir.path field must be
+ /// freed with the given allocator.
+ pub fn defaultDir(io: std.Io, alloc: Allocator, environ_map: *const std.process.Environ.Map) !Dir {
+-    const crash_dir = try internal_os.xdg.state(io, alloc, environ_map, .{ .subdir = "ghostty/crash" });
++    const crash_dir = try internal_os.xdg.state(io, alloc, environ_map, .{ .subdir = "basic-r/crash" });
+     errdefer alloc.free(crash_dir);
+     return .{ .path = crash_dir };
+ }
+--- a/src/crash/sentry.zig
++++ b/src/crash/sentry.zig
+@@ -203,7 +203,7 @@
+         io,
+         alloc,
+         environ_map,
+-        .{ .subdir = "ghostty/sentry" },
++        .{ .subdir = "basic-r/sentry" },
+     );
+ }
+ 
+--- a/src/cli/ssh.zig
++++ b/src/cli/ssh.zig
+@@ -284,7 +284,7 @@
+         };
+ 
+         const cache: ?DiskCache = if (opts.cache) cache: {
+-            const path = DiskCache.defaultPath(alloc, "ghostty") catch |err| {
++            const path = DiskCache.defaultPath(alloc, "basic-r") catch |err| {
+                 warnPrint(stderr, "ghostty terminfo cache unavailable: {t}", .{err});
+                 break :session .{ .term = "xterm-256color" };
+             };
+--- a/src/cli/ssh_cache.zig
++++ b/src/cli/ssh_cache.zig
+@@ -140,7 +140,7 @@
+     }
+ 
+     // Setup our disk cache to the standard location
+-    const cache_path = DiskCache.defaultPath(alloc, "ghostty") catch |err| {
++    const cache_path = DiskCache.defaultPath(alloc, "basic-r") catch |err| {
+         try stderr.print(
+             "Error: unable to determine the cache path: {t}\n",
+             .{err},

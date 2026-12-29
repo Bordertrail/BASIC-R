@@ -1,0 +1,3 @@
+bigint binary bit blob bool boolean bytea char character date datetime decimal double enum float int integer
+interval json jsonb longblob longtext mediumblob mediumint mediumtext numeric real serial smallint text time
+timestamp timestamptz tinyint uuid varbinary varchar

@@ -1,0 +1,164 @@
+"""Negative tests for the disposable Release PTY and recovery checks."""
+import contextlib
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import check_release as release
+
+
+class WindowDiagnostics(unittest.TestCase):
+    def test_callback_after_close(self):
+        with self.assertRaisesRegex(RuntimeError, "WindowId"):
+            release.check_window_log(
+                b"Release sample\nERROR  dispatching input for window WindowId(2v3): window not found\n"
+                b"Release requested quit immediate=1\n")
+
+    def test_unrelated_warning(self):
+        release.check_window_log(b"WARN  skipping duplicate font\nRelease requested quit\n")
+
+
+class SoakRecords(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.app = self.home / "BASIC-R.app"
+        self.folders = [self.home / f"独立目录 {i} 😀" for i in range(8)]
+        # These are record parser tests. Never probe the host PID space.
+        child_check = patch.object(release, "check_exited")
+        self.exited = child_check.start()
+        self.addCleanup(child_check.stop)
+        for i, folder in enumerate(self.folders):
+            self.record(i, folder, i)
+
+    def record(self, i, folder, device):
+        pid = 201 + i
+        (self.home / f"login-{pid}").write_text(
+            f"{pid}\n{folder}\n{self.app}/Contents/MacOS\n{self.app}/Contents/Resources/ghostty\n"
+            f"本机测试\n/dev/ttys{device:03}\n")
+        self.heartbeat(pid, range(1, 6))
+
+    def heartbeat(self, pid, numbers):
+        (self.home / f"heartbeat-{pid}").write_text(
+            "".join(f"{n} {n}.000 {n}.015\n" for n in numbers))
+
+    def verify(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            release.verify_terminals(self.home, self.app, self.folders, 5)
+        return output.getvalue()
+
+    def test_every_tab_is_accounted_for(self):
+        self.assertIn("shells=8 ttys=8 cycles=5..5 lines=1280 remaining=0", self.verify())
+        self.assertEqual(self.exited.call_count, 8)
+        self.assertFalse(list(self.home.glob("login-*")))
+        self.assertFalse(list(self.home.glob("heartbeat-*")))
+
+    def test_duplicate_tty(self):
+        self.record(7, self.folders[7], 0)
+        with self.assertRaisesRegex(RuntimeError, "identity"):
+            self.verify()
+
+    def test_wrong_working_directory(self):
+        self.record(5, self.folders[0], 5)
+        with self.assertRaisesRegex(RuntimeError, "identity"):
+            self.verify()
+
+    def test_missing_inactive_tab(self):
+        (self.home / "login-205").unlink()
+        with self.assertRaisesRegex(RuntimeError, "unreported"):
+            self.verify()
+
+    def test_interrupted_output(self):
+        self.heartbeat(203, [1, 2, 4, 5, 6])
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.verify()
+
+    def test_early_exit(self):
+        self.heartbeat(205, [1, 2])
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.verify()
+
+    def test_all_slow_shells_reported(self):
+        self.heartbeat(201, [1])
+        self.heartbeat(206, [1, 2, 3])
+        with self.assertRaisesRegex(RuntimeError, "login-201 after 1 cycles, login-206 after 3 cycles"):
+            self.verify()
+        self.assertEqual(self.exited.call_count, 8)
+
+    def test_write_and_sleep_measured_separately(self):
+        (self.home / "heartbeat-201").write_text("1 0 0.25\n2 1 1.5\n3 3.1 3.2\n4 4 4.1\n")
+        self.assertIn("max_write=0.500 max_wait=1.600 waits_over_1.5s=1", self.verify())
+
+    def test_surviving_child_is_a_failure(self):
+        self.exited.side_effect = RuntimeError("still alive")
+        with self.assertRaisesRegex(RuntimeError, "still alive"):
+            self.verify()
+
+
+class IntentMetadata(unittest.TestCase):
+    def test_unordered_declarations_and_pairs(self):
+        import json
+        from intent_metadata import encode
+
+        def sample(reverse):
+            pairs = [("Multiline", {"int": 1}), ("Autocorrect", {"int": 0})]
+            enums = [{"identifier": name, "cases": ["z", "a"]} for name in ("Key", "Action")]
+            if reverse:
+                pairs.reverse()
+                enums.reverse()
+            params = [{"name": "text", "typeSpecificMetadata": [v for p in pairs for v in p]},
+                      {"name": "terminal"}]
+            return {"enums": enums, "actions": {"InputTextIntent": {"parameters": params}}}
+
+        encoded = encode(sample(True))
+        self.assertEqual(encoded, encode(sample(False)))
+        self.assertEqual(encoded, encode(json.loads(encoded)))
+        obj = json.loads(encoded)
+        self.assertEqual([e["cases"] for e in obj["enums"]], [["z", "a"], ["z", "a"]])
+        params = obj["actions"]["InputTextIntent"]["parameters"]
+        self.assertEqual([p["name"] for p in params], ["text", "terminal"])
+        self.assertEqual(params[0]["typeSpecificMetadata"],
+                         ["Autocorrect", {"int": 0}, "Multiline", {"int": 1}])
+
+    def test_unknown_parameter_formats(self):
+        import json
+        from intent_metadata import encode
+
+        for values in [["z", {}, "z", {}], ["z", {}, "x"], ["z", 2, "a", 1], {}, []]:
+            obj = {"actions": {"Intent": {"parameters": [{"typeSpecificMetadata": values}]}}}
+            expected = json.loads(json.dumps(obj))
+            self.assertEqual(json.loads(encode(obj)), expected)
+
+
+class BundleComparison(unittest.TestCase):
+    def test_compare_contents_links_and_modes(self):
+        from compare_bundles import compare
+        with tempfile.TemporaryDirectory() as base, contextlib.redirect_stdout(io.StringIO()):
+            apps = [Path(base) / name for name in ("first", "second")]
+            for app in apps:
+                folder = app / "Contents/MacOS"
+                folder.mkdir(parents=True)
+                exe = folder / "BASIC-R"
+                exe.write_bytes(b"program")
+                exe.chmod(0o755)
+                (folder / "ghostty").symlink_to("BASIC-R")
+            compare(*apps)
+            exe.write_bytes(b"different")
+            with self.assertRaises(ValueError):
+                compare(*apps)
+            exe.write_bytes(b"program")
+            exe.chmod(0o644)
+            with self.assertRaises(ValueError):
+                compare(*apps)
+            exe.chmod(0o755)
+            (folder / "ghostty").unlink()
+            (folder / "ghostty").symlink_to("./BASIC-R")
+            with self.assertRaises(ValueError):
+                compare(*apps)
+
+
+if __name__ == "__main__":
+    unittest.main()

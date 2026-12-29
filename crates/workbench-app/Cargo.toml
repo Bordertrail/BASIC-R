@@ -1,0 +1,25 @@
+[package]
+name = "workbench-app"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+gpui = "=0.3.0"
+image = { version = "=0.25.10", default-features = false }
+gpui_platform_macos = { version = "=0.3.0", default-features = false }
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+workbench-core = { path = "../workbench-core" }
+ghostty-host = { path = "../ghostty-host" }
+log = "0.4"
+workbench-services = { path = "../workbench-services" }
+
+tempfile = "3"
+jiff = "0.2"
+async-channel = "=2.5.0"
+url = "=2.5.9"
+unicode-segmentation = "=1.14.0"
+icu_properties = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+
+[features]
+startup-metrics = ["ghostty-host/startup-metrics"]
