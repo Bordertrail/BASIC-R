@@ -63,6 +63,7 @@ static bool wbSecureAction(ghostty_target_s target,ghostty_action_secure_input_e
         bool after=mode==GHOSTTY_SECURE_INPUT_TOGGLE?!before:mode==GHOSTTY_SECURE_INPUT_ON;
         if(v){
             if(!v.surface)return;
+            if(after)wbForgetOverviewFrame(v);
             v.passwordInput=after;
             wbSecureRefresh();
         }else wb_choose_input(after);

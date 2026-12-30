@@ -159,6 +159,14 @@ impl Workbench {
         }
         if (2..=8).contains(&n) {
             let pane = &self.shells[0];
+            if n == 5 {
+                // The notification test below exercises a focused terminal.
+                // The preceding theme probe can have changed the key window.
+                w.activate_window();
+                if ghostty_host::titles::fixture_window_occluded(w) {
+                    crate::request_fixture_frame(w, cx);
+                }
+            }
             if n == 6 {
                 eprintln!(
                     "Decorations existing={}",

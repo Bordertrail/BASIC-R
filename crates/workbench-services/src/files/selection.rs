@@ -5,15 +5,26 @@ use std::{
 };
 
 pub fn visible(rows: &[Row], filter: &str) -> Vec<usize> {
+    visible_until(rows, filter, || false).expect("unconditional filter")
+}
+
+pub fn visible_until(
+    rows: &[Row],
+    filter: &str,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<usize>> {
     let query = crate::collation::Needle::new(filter.trim());
     if query.is_empty() {
-        return (0..rows.len()).collect();
+        return Some((0..rows.len()).collect());
     }
     let mut included = vec![false; rows.len()];
     // Rows are depth first. Keep the parent's match separate from its
     // visibility: one matching child must not expose all its siblings.
     let mut parents: Vec<(usize, bool)> = vec![];
     for (i, row) in rows.iter().enumerate() {
+        if i % 128 == 0 && cancelled() {
+            return None;
+        }
         parents.truncate(row.depth);
         let matched = parents.last().is_some_and(|p| p.1)
             || row
@@ -33,11 +44,13 @@ pub fn visible(rows: &[Row], filter: &str) -> Vec<usize> {
             parents.push((i, matched))
         }
     }
-    included
-        .iter()
-        .enumerate()
-        .filter_map(|(i, show)| show.then_some(i))
-        .collect()
+    Some(
+        included
+            .iter()
+            .enumerate()
+            .filter_map(|(i, show)| show.then_some(i))
+            .collect(),
+    )
 }
 pub fn top_level(paths: &[PathBuf]) -> Vec<PathBuf> {
     let all = paths.iter().map(PathBuf::as_path).collect::<BTreeSet<_>>();
@@ -107,6 +120,27 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn abandoned_query_never_returns_partial_results() {
+        let rows = vec![
+            Row {
+                path: "中文".into(),
+                folder: false,
+                expanded: false,
+                depth: 0
+            };
+            512
+        ];
+        let checks = std::cell::Cell::new(0);
+        let result = visible_until(&rows, "中文", || {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        });
+        assert!(result.is_none());
+        assert_eq!(checks.get(), 2);
+        assert_eq!(visible(&rows, "中").len(), 512);
+    }
+
     #[test]
     fn localized_filter_and_visible_selection_keep_natural_order() {
         let rows = [

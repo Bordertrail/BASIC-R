@@ -8,6 +8,9 @@ use unicode_segmentation::UnicodeSegmentation;
 pub struct Log {
     pub text: String,
     pub links: Vec<Location>,
+    // UTF-8 and UTF-16 lengths up to the last complete LF. Computed off
+    // the UI thread alongside the file link offsets.
+    complete: (usize, usize),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
@@ -137,42 +140,152 @@ fn resolve(raw: &str, root: &Path, cwd: &Path) -> Option<PathBuf> {
     })
 }
 impl Log {
+    pub fn complete_lines(&self) -> (&str, usize) {
+        (&self.text[..self.complete.0], self.complete.1)
+    }
+
     pub fn parse(output: &str, root: &Path, cwd: &Path) -> Self {
-        let text = ANSI.replace_all(output, "").replace('\0', "�");
-        let mut links = vec![];
+        LogParser::new(root, cwd).finish(output)
+    }
+}
+
+// One run owns a bounded 128 KiB tail. Reuse only a byte-identical prefix
+// ending at LF, never a partial code point, escape, or CR update. A rolling
+// tail can still reuse path resolutions for lines that moved.
+#[derive(Default)]
+struct Prefix {
+    raw: String,
+    normalized: Log,
+    utf16: usize,
+}
+
+pub struct LogParser<'a> {
+    root: &'a Path,
+    cwd: &'a Path,
+    checked: std::time::Instant,
+    prefix: Prefix,
+    paths: std::collections::HashMap<Box<str>, Option<PathBuf>>,
+    path_bytes: usize,
+}
+
+impl<'a> LogParser<'a> {
+    pub fn new(root: &'a Path, cwd: &'a Path) -> Self {
+        Self {
+            root,
+            cwd,
+            checked: std::time::Instant::now(),
+            prefix: Default::default(),
+            paths: Default::default(),
+            path_bytes: 0,
+        }
+    }
+
+    pub fn update(&mut self, output: &str) -> Log {
+        if self.checked.elapsed() >= std::time::Duration::from_secs(1) {
+            *self = Self::new(self.root, self.cwd);
+        }
+        let mut prefix = std::mem::take(&mut self.prefix);
+        if !output.starts_with(&prefix.raw) {
+            prefix = Prefix::default();
+        }
+        let tail = &output[prefix.raw.len()..];
+        // An OSC sequence can contain newlines. Never split such a sequence
+        // across snapshots or let a partial OSC poison a later prefix.
+        let cut = if tail.contains("\x1b]") || output.len() > super::MAX_OUTPUT * 3 {
+            0
+        } else {
+            tail.rfind('\n').map_or(0, |i| i + 1)
+        };
+        if cut != 0 {
+            self.append(&tail[..cut], &mut prefix.normalized, &mut prefix.utf16);
+            prefix.raw.push_str(&tail[..cut]);
+        }
+        let mut log = prefix.normalized.clone();
+        let mut offset = prefix.utf16;
+        self.prefix = prefix;
+        self.append(&tail[cut..], &mut log, &mut offset);
+        log
+    }
+
+    // Revalidate every distinct path at EOF, even for a short build that
+    // replaced an output file within the cache's one-second lifetime.
+    pub fn finish(self, output: &str) -> Log {
+        let mut parser = Self::new(self.root, self.cwd);
+        drop(self);
+        let mut log = Log::default();
         let mut offset = 0;
-        let mut cache = std::collections::HashMap::new();
-        for raw in lines(&text) {
+        parser.append(output, &mut log, &mut offset);
+        log
+    }
+
+    fn append(&mut self, output: &str, log: &mut Log, offset: &mut usize) {
+        if output.is_empty() {
+            return;
+        }
+        let start = log.text.len();
+        let clean = ANSI.replace_all(output, "");
+        if clean.contains('\0') {
+            log.text.push_str(&clean.replace('\0', "�"));
+        } else {
+            log.text.push_str(&clean);
+        }
+        let mut bytes = start;
+        for raw in lines(&log.text[start..]) {
             let line = raw.trim_end_matches(LINE_END);
-            let start = PREFIX.find(line).unwrap().end();
-            for ext in EXTENSION.find_iter(line) {
-                if ext.start() <= start {
-                    continue;
-                }
-                let Some((row, column, span)) = position(&line[ext.end()..]) else {
-                    continue;
-                };
-                let file = &line[start..ext.end()];
-                if file.len() > 4096 {
-                    break;
-                }
-                let Some(path) = cache
-                    .entry(file)
-                    .or_insert_with(|| resolve(file, root, cwd))
-                else {
-                    continue;
-                };
-                links.push(Location {
-                    path: path.clone(),
-                    line: row,
-                    column,
-                    range: (offset + line[..start].encode_utf16().count())
-                        ..(offset + line[..ext.end() + span].encode_utf16().count()),
-                });
+            if line.as_bytes().contains(&b'.')
+                && let Some(mut link) = self.location(line)
+            {
+                link.range.start += *offset;
+                link.range.end += *offset;
+                log.links.push(link);
+            }
+            *offset += raw.encode_utf16().count();
+            bytes += raw.len();
+            if raw.ends_with('\n') {
+                log.complete = (bytes, *offset);
+            }
+        }
+    }
+
+    fn resolve(&mut self, file: &str) -> Option<PathBuf> {
+        if let Some(path) = self.paths.get(file) {
+            return path.clone();
+        }
+        let path = resolve(file, self.root, self.cwd);
+        let bytes = file.len() + path.as_ref().map_or(0, |p| p.as_os_str().len());
+        if self.paths.len() >= 4096 || self.path_bytes + bytes > super::MAX_OUTPUT * 4 {
+            self.paths.clear();
+            self.path_bytes = 0;
+        }
+        self.path_bytes += bytes;
+        self.paths.insert(file.into(), path.clone());
+        path
+    }
+
+    fn location(&mut self, line: &str) -> Option<Location> {
+        let start = PREFIX.find(line).unwrap().end();
+        for ext in EXTENSION.find_iter(line) {
+            if ext.start() <= start {
+                continue;
+            }
+            let Some((row, column, span)) = position(&line[ext.end()..]) else {
+                continue;
+            };
+            let file = &line[start..ext.end()];
+            if file.len() > 4096 {
                 break;
             }
-            offset += raw.encode_utf16().count();
+            let Some(path) = self.resolve(file) else {
+                continue;
+            };
+            return Some(Location {
+                path,
+                line: row,
+                column,
+                range: line[..start].encode_utf16().count()
+                    ..line[..ext.end() + span].encode_utf16().count(),
+            });
         }
-        Self { text, links }
+        None
     }
 }

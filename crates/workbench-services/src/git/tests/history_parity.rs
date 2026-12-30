@@ -139,7 +139,14 @@ fn real_history_beyond_output_budget() -> Result<()> {
     drop(data);
     git(dir, &["checkout", "main", "--", "item.txt"])?;
     let repo = open(dir);
-    let result = repo.history("最早", 1)?;
+    // The first two records prove the page has a successor. Stop the
+    // producer with a full pipe without cancelling another read on the token.
+    let token = file::ReadToken::default();
+    let first = repo.history_with("xxxxxxxx", 1, &token)?;
+    assert_eq!(first.entries.len(), 1);
+    assert_eq!(first.entries[0].subject.len(), large.len());
+    assert!(first.more && !token.cancelled() && !token.page_ready());
+    let result = repo.history_with("最早", 1, &token)?;
     assert_eq!(result.entries.len(), 1);
     assert!(!result.more);
     let file = file::File::resolve(&dir.join("item.txt"))?.unwrap();

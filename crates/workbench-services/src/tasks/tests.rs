@@ -600,3 +600,52 @@ fn diagnostic_position_limits_match_source_grapheme_rules() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn streamed_diagnostics_match_complete_tail_and_recheck_on_finish() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let name = root.join("中文.ts");
+    fs::write(&name, "")?;
+    let mut parser = LogParser::new(&root, &root);
+    let bytes = "😀\r\n\x1b[31m中文.ts:3:2\x1b[0m\r\n中文.ts:4:1\u{2028}中文.ts:1:2".as_bytes();
+    for end in 1..=bytes.len() {
+        let snap = String::from_utf8_lossy(&bytes[..end]);
+        assert_eq!(parser.update(&snap), Log::parse(&snap, &root, &root));
+    }
+    for start in 1..=bytes.len() {
+        let snap = String::from_utf8_lossy(&bytes[start..]);
+        assert_eq!(parser.update(&snap), Log::parse(&snap, &root, &root));
+    }
+    let snap = String::from_utf8_lossy(bytes);
+    assert_eq!(parser.update(&snap).links.len(), 3);
+    fs::remove_file(name)?;
+    assert!(parser.finish(&snap).links.is_empty());
+    Ok(())
+}
+
+#[test]
+fn streaming_log_recomputes_partial_osc_and_utf16_after_a_roll() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    fs::write(root.join("a.ts"), "")?;
+    let mut parser = LogParser::new(&root, &root);
+    let raw = "前缀😀\r\n\x1b[33ma.ts:3:1\x1b[0m\n\x1b]0;broken\na.ts:4:2\x07a.ts:8:1\r\n\0e\u{301}\na.ts:1:4";
+    for end in 0..=raw.len() {
+        let snap = String::from_utf8_lossy(&raw.as_bytes()[..end]);
+        assert_eq!(parser.update(&snap), Log::parse(&snap, &root, &root));
+    }
+    for i in 0..200 {
+        // A ring buffer can discard bytes in the middle of a UTF-8 scalar.
+        let suffix = String::from_utf8_lossy(&raw.as_bytes()[i % raw.len()..]);
+        let snap = format!("{suffix}\na.ts:{i}:3\n尾部😀");
+        let parsed = parser.update(&snap);
+        assert_eq!(parsed, Log::parse(&snap, &root, &root));
+        let complete = parsed.text.strip_suffix("尾部😀").unwrap();
+        assert_eq!(
+            parsed.complete_lines(),
+            (complete, complete.encode_utf16().count())
+        );
+    }
+    Ok(())
+}

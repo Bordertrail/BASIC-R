@@ -27,6 +27,7 @@ repository = "https://github.com/zed-industries/gpui"
 resolver = "2"
 
 [features]
+workbench-metrics = ["gpui_platform_apple/workbench-metrics"]
 bench-support = [
     "gpui/bench-support",
     "gpui_platform_apple/bench-support",

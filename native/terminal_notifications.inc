@@ -346,6 +346,9 @@ bool wb_fixture_notice(void *ptr){
     UNMutableNotificationContent *legacy=[r.content mutableCopy];
     legacy.userInfo=@{@"surface":wbNoticeSurface(v)};
     UNNotificationRequest *fallback=[UNNotificationRequest requestWithIdentifier:r.identifier content:legacy trigger:nil];
+    if(!wbFocused(v))fprintf(stderr,"Notice focus key=%d responder=%d hidden=%d occluded=%d\n",
+        v.window.keyWindow,v.window.firstResponder==v,v.hiddenOrHasHiddenAncestor,
+        !(v.window.occlusionState&NSWindowOcclusionStateVisible));
     BOOL policy=wbFocused(v) && wbShouldPresentNotice(r) && !wbShouldPresentNotice(fallback);
     for(id flag in @[@YES, @"false", @[]]){
         legacy.userInfo=@{@"surface":wbNoticeSurface(v),@"requireFocus":flag};

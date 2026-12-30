@@ -3,7 +3,7 @@ mod history;
 mod log;
 use crate::configuration::Task;
 pub use history::Record;
-pub use log::{Location, Log};
+pub use log::{Location, Log, LogParser};
 use std::{
     collections::VecDeque,
     io::{self, Read},
@@ -260,17 +260,45 @@ fn run(root: &Path, task: &Task, control: &Control, isolated: bool) -> io::Resul
             stopped: true,
         });
     }
+    // The pipe owner must never wait for filesystem lookups while a build
+    // is running. One waiting snapshot plus the current tail bounds memory.
+    thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(1);
+        let parser = thread::Builder::new()
+            .name("task-diagnostics".into())
+            .spawn_scoped(scope, || {
+                let mut parser = LogParser::new(root, &directory);
+                for (bytes, last) in rx {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if last {
+                        let log = parser.finish(&text);
+                        *control.latest.lock().unwrap() = Some(log);
+                        break;
+                    }
+                    let log = parser.update(&text);
+                    *control.latest.lock().unwrap() = Some(log);
+                }
+            })?;
+        let result = drain(cmd, &mut input, control, tx);
+        parser
+            .join()
+            .map_err(|_| io::Error::other("任务日志线程中断"))?;
+        result
+    })
+}
+
+fn drain(
+    mut cmd: Command,
+    input: &mut io::PipeReader,
+    control: &Control,
+    tx: std::sync::mpsc::SyncSender<(Vec<u8>, bool)>,
+) -> io::Result<Completion> {
     let mut child = cmd.spawn()?;
     drop(cmd);
     let group = -(child.id() as i32);
     // Drop old bytes from the front without shifting a full log for each
     // chunk. A contiguous UTF-8 view is needed only when a snapshot is sent.
     let mut buffer = VecDeque::with_capacity(MAX_OUTPUT);
-    let publish = |buffer: &mut VecDeque<u8>| {
-        let tail = String::from_utf8_lossy(buffer.make_contiguous());
-        let log = Log::parse(&tail, root, &directory);
-        *control.latest.lock().unwrap() = Some(log);
-    };
     let mut chunk = [0u8; 8192];
     let mut dirty = false;
     let mut eof = false;
@@ -299,7 +327,7 @@ fn run(root: &Path, task: &Task, control: &Control, isolated: bool) -> io::Resul
         if eof {
             thread::sleep(Duration::from_millis(40));
         } else {
-            match read_chunk(&mut input, &mut buffer, &mut chunk, 60) {
+            match read_chunk(input, &mut buffer, &mut chunk, 60) {
                 Ok(Some(0)) => eof = true,
                 Ok(Some(_)) => dirty = true,
                 Ok(None) => {}
@@ -307,22 +335,23 @@ fn run(root: &Path, task: &Task, control: &Control, isolated: bool) -> io::Resul
             }
         }
         if dirty && last.elapsed() >= Duration::from_millis(120) {
-            publish(&mut buffer);
+            dirty = tx
+                .try_send((buffer.make_contiguous().to_vec(), false))
+                .is_err();
             last = Instant::now();
-            dirty = false;
         }
     };
     if let Some(e) = failure {
         return Err(e);
     }
     for _ in 0..128 {
-        if !matches!(read_chunk(&mut input,&mut buffer,&mut chunk,0)?,Some(n)if n>0) {
+        if !matches!(read_chunk(input,&mut buffer,&mut chunk,0)?,Some(n)if n>0) {
             break;
         }
-        dirty = true;
     }
-    if dirty {
-        publish(&mut buffer);
+    if !buffer.is_empty() {
+        tx.send((buffer.into(), true))
+            .map_err(|_| io::Error::other("任务日志线程中断"))?;
     }
     Ok(Completion {
         status: status

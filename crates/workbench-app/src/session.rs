@@ -2,8 +2,11 @@ use std::time::{Duration, Instant};
 use std::{
     io,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender},
-    thread::{self, JoinHandle},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender},
+    },
+    thread,
 };
 use workbench_services::codex::History;
 use workbench_services::workspace::{BrowserState, Store, TerminalTab, ViewState};
@@ -99,25 +102,123 @@ pub struct Session {
     writer: Option<Writer>,
 }
 
-enum Write {
-    Layout(ViewState),
-    Browser(Box<BrowserState>, Vec<SessionProbe>),
-    Opened,
+#[derive(Default)]
+struct Pending {
+    layout: Option<ViewState>,
+    browser: Option<(BrowserState, Vec<SessionProbe>)>,
+    opened: bool,
+}
+struct Destination {
+    path: PathBuf,
+    store: Store,
+    pending: Mutex<Option<Pending>>,
+    errors: mpsc::SyncSender<String>,
+}
+
+impl Destination {
+    fn flush(&self) {
+        let Some(mut batch) = self.pending.lock().unwrap().take() else {
+            return;
+        };
+        if let Some((state, probes)) = &mut batch.browser
+            && !probes.is_empty()
+            && let Some(history) = History::configured()
+        {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            update_saved_ids(&mut state.terminals, probes, |p| {
+                p.identify(&history, Some(deadline))
+            });
+        }
+        if let Err(e) = self.store.save_session(
+            &self.path,
+            batch.layout,
+            batch.browser.map(|(state, _)| state),
+            batch.opened,
+        ) {
+            log::warn!("workspace state: {e}");
+            let _ = self.errors.try_send(format!("工作区记录未保存：{e}"));
+        }
+    }
+}
+
+struct Wake {
+    target: Arc<Destination>,
+    due: Instant,
 }
 
 struct Writer {
-    tx: Option<Sender<Write>>,
+    target: Option<Arc<Destination>>,
+    tx: Sender<Wake>,
     errors: Receiver<String>,
-    worker: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    fn new(path: PathBuf, store: Store) -> io::Result<Self> {
+        // One serial worker across all windows. There is at most one queued
+        // wake per live destination. The queue carries no layout snapshots.
+        static WRITER: Mutex<Option<Sender<Wake>>> = Mutex::new(None);
+        let mut sender = WRITER.lock().unwrap();
+        let tx = if let Some(tx) = sender.as_ref() {
+            tx.clone()
+        } else {
+            let (tx, rx) = mpsc::channel::<Wake>();
+            thread::Builder::new()
+                .name("workspace-state".into())
+                .spawn(move || {
+                    for Wake { target, due } in rx {
+                        // Delay from enqueue time. Simultaneous window changes
+                        // share a debounce interval, even after a slow disk sync.
+                        if Arc::strong_count(&target) > 1
+                            && let Some(delay) = due.checked_duration_since(Instant::now())
+                        {
+                            thread::sleep(delay);
+                        }
+                        target.flush();
+                    }
+                })?;
+            *sender = Some(tx.clone());
+            tx
+        };
+        let (errors_tx, errors) = mpsc::sync_channel(1);
+        let target = Arc::new(Destination {
+            path,
+            store,
+            pending: Mutex::new(None),
+            errors: errors_tx,
+        });
+        Ok(Self {
+            target: Some(target),
+            tx,
+            errors,
+        })
+    }
+    fn submit(&self, apply: impl FnOnce(&mut Pending)) {
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let mut batch = target.pending.lock().unwrap();
+        let notify = batch.is_none();
+        apply(batch.get_or_insert_default());
+        if notify
+            && self
+                .tx
+                .send(Wake {
+                    target: target.clone(),
+                    due: Instant::now() + Duration::from_millis(12),
+                })
+                .is_err()
+        {
+            let _ = target.errors.try_send("工作区记录写入线程已停止".into());
+        }
+    }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        // Flush the last completed gesture before the final window exits.
-        self.tx.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Only our own queued/in-flight flush holds the error sender now.
+        // Disconnect is a per-window barrier, including shutdown probes.
+        self.target.take();
+        while self.errors.recv().is_ok() {}
     }
 }
 
@@ -128,17 +229,16 @@ impl Session {
         store: Option<Store>,
     ) -> io::Result<Self> {
         let mut notice = String::new();
-        let candidate = match (explicit, &store) {
-            (Some(path), _) => path,
-            (None, Some(store)) => store
-                .last_available()
-                .unwrap_or_else(|e| {
-                    notice = format!("无法恢复最近项目：{e}");
-                    None
-                })
-                .unwrap_or(fallback),
-            _ => fallback,
-        };
+        let snapshot = store.as_ref().and_then(|s| match s.snapshot() {
+            Ok(snapshot) => Some(snapshot),
+            Err(e) => {
+                notice = format!("无法读取布局，保留原始记录：{e}");
+                None
+            }
+        });
+        let candidate = explicit
+            .or_else(|| snapshot.as_ref().and_then(|s| s.last_available()))
+            .unwrap_or(fallback);
         let root = candidate.canonicalize()?;
         if !root.is_dir() {
             return Err(io::Error::new(
@@ -161,77 +261,19 @@ impl Session {
             known: false,
             pending_launch_layout: false,
         };
-        if let Some(store) = store {
-            match store.state(&session.root) {
-                // The previous format persisted terminal-only mode. BASIC
-                // reopens the last visible Files/Git panel at its saved ratio.
-                Ok(state) => {
-                    session.state = ViewState {
-                        collapsed: false,
-                        ..state
-                    }
-                }
-                Err(e) => {
-                    session.notice = format!("无法读取布局，保留原始记录：{e}");
-                    return Ok(session);
-                }
+        if let (Some(store), Some(snapshot)) = (store, snapshot) {
+            let (state, browser, known) = snapshot.take_project(&session.root);
+            // The previous format persisted terminal-only mode. Reopen
+            // the last visible Files/Git panel at its saved ratio.
+            session.state = ViewState {
+                collapsed: false,
+                ..state
+            };
+            session.known = known;
+            if let Some(browser) = browser {
+                session.browser = browser;
             }
-            let saved = store.saved_browser(&session.root)?;
-            session.known = saved.is_some() || store.recent()?.contains(&session.root);
-            if let Some(saved) = saved {
-                session.browser = saved;
-            }
-            let path = session.root.clone();
-            let (tx, rx) = mpsc::channel();
-            let (errors_tx, errors) = mpsc::channel();
-            let worker = thread::Builder::new()
-                .name("workspace-state".into())
-                .spawn(move || {
-                    let report = |e: io::Error| {
-                        log::warn!("workspace state: {e}");
-                        let _ = errors_tx.send(format!("工作区记录未保存：{e}"));
-                    };
-                    while let Ok(first) = rx.recv() {
-                        let mut layout = None;
-                        let mut browser = None;
-                        let mut opened = false;
-                        for update in std::iter::once(first).chain(rx.try_iter()) {
-                            match update {
-                                Write::Browser(state, probes) => browser = Some((state, probes)),
-                                Write::Layout(state) => layout = Some(state),
-                                Write::Opened => opened = true,
-                            }
-                        }
-                        if let Some(state) = layout
-                            && let Err(e) = store.save(&path, state)
-                        {
-                            report(e);
-                        }
-                        if let Some((mut state, probes)) = browser {
-                            if !probes.is_empty()
-                                && let Some(history) = History::configured()
-                            {
-                                // Share one shutdown budget across all tabs. Never
-                                // assign an unverified ID just to fill the layout.
-                                let deadline = Instant::now() + Duration::from_millis(300);
-                                update_saved_ids(&mut state.terminals, &probes, |p| {
-                                    p.identify(&history, Some(deadline))
-                                });
-                            }
-                            if let Err(e) = store.save_browser(&path, *state) {
-                                report(e);
-                            }
-                        }
-                        if opened && let Err(e) = store.record(&path) {
-                            report(e);
-                        }
-                    }
-                })?;
-            session.writer = Some(Writer {
-                tx: Some(tx),
-                errors,
-                worker: Some(worker),
-            });
+            session.writer = Some(Writer::new(session.root.clone(), store)?);
         }
         Ok(session)
     }
@@ -239,8 +281,8 @@ impl Session {
     pub fn save_browser(&mut self, state: BrowserState) {
         if self.pending_launch_layout || self.browser != state {
             self.pending_launch_layout = false;
-            if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
-                let _ = tx.send(Write::Browser(Box::new(state.clone()), Vec::new()));
+            if let Some(tx) = self.writer.as_ref() {
+                tx.submit(|batch| batch.browser = Some((state.clone(), vec![])));
             }
             self.browser = state;
         }
@@ -252,7 +294,7 @@ impl Session {
         selected: usize,
         probes: Vec<SessionProbe>,
     ) {
-        if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref())
+        if let Some(tx) = self.writer.as_ref()
             && (self.pending_launch_layout
                 || !probes.is_empty()
                 || tabs != self.browser.terminals
@@ -261,23 +303,23 @@ impl Session {
             self.pending_launch_layout = false;
             self.browser.terminals = tabs;
             self.browser.terminal = selected;
-            let _ = tx.send(Write::Browser(Box::new(self.browser.clone()), probes));
+            tx.submit(|batch| batch.browser = Some((self.browser.clone(), probes)));
         }
     }
 
     // When there is no application-level catalog, only register a session
     // once a window has actually been constructed for it.
     pub fn record_opened(&self) {
-        if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
-            let _ = tx.send(Write::Opened);
+        if let Some(tx) = self.writer.as_ref() {
+            tx.submit(|batch| batch.opened = true);
         }
     }
 
     pub fn save(&mut self, state: ViewState) {
         if self.state != state {
             self.state = state;
-            if let Some(tx) = self.writer.as_ref().and_then(|w| w.tx.as_ref()) {
-                let _ = tx.send(Write::Layout(state));
+            if let Some(tx) = self.writer.as_ref() {
+                tx.submit(|batch| batch.layout = Some(state));
             }
         }
     }
@@ -468,6 +510,7 @@ mod tests {
             directory: dir.clone(),
             codex: true,
             session: None,
+            note: None,
         });
         let probe = |tab: usize| SessionProbe {
             tab,
@@ -527,6 +570,7 @@ mod tests {
                     directory: root.clone(),
                     codex: n != 6,
                     session: (n == 0).then(|| id(0)),
+                    note: None,
                 })
                 .collect(),
             ..Default::default()
@@ -573,6 +617,7 @@ mod tests {
                 directory: root.join("已移除"),
                 codex: true,
                 session: Some(id.to_uppercase()),
+                note: None,
             }],
             terminal: 7,
             ..Default::default()
@@ -597,6 +642,47 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn eight_projects_close_during_a_burst_without_losing_last_changes() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let store = Store::new(base.join("state"));
+        let mut sessions = Vec::new();
+        for n in 0..8 {
+            let root = base.join(format!("project{n}"));
+            std::fs::create_dir(&root)?;
+            let s = Session::open(Some(root), base.clone(), Some(store.clone()))?;
+            s.record_opened();
+            sessions.push(s);
+        }
+        for i in 0..500 {
+            for (n, s) in sessions.iter_mut().enumerate() {
+                s.save(ViewState {
+                    collapsed: i % 2 != 0,
+                    ..Default::default()
+                });
+                s.save_browser(BrowserState {
+                    opened: Some(format!("{n}-{i}.rs").into()),
+                    ..Default::default()
+                });
+            }
+        }
+        // Simulate a second window writing an unrelated field.
+        store.save_background(Some(0x123456))?;
+        let expected = sessions
+            .iter()
+            .map(|s| (s.root.clone(), s.browser.clone()))
+            .collect::<Vec<_>>();
+        drop(sessions);
+        assert_eq!(store.background()?, Some(0x123456));
+        assert_eq!(store.recent()?.len(), 8);
+        for (path, expected) in expected {
+            let (layout, restored, known) = store.snapshot()?.take_project(&path);
+            assert!(layout.collapsed && known);
+            assert_eq!(restored, Some(expected));
+        }
+        Ok(())
+    }
+    #[test]
     fn final_layout_survives_pending_browser_restore_and_writer_coalescing() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -614,6 +700,7 @@ mod tests {
                 directory: root.clone(),
                 codex: true,
                 session: Some("316fd32c-62a8-47ed-b81b-c0d69f9ef233".into()),
+                note: None,
             },
             TerminalTab {
                 directory: root.clone(),

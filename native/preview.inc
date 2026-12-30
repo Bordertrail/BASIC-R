@@ -26,6 +26,8 @@ static NSOperationQueue *wbAssetQueue(void){
 @interface WBPreview : NSObject <WKURLSchemeHandler, WKNavigationDelegate>
 @property(copy) NSString *root, *file, *link, *failure, *host;
 @property(strong) NSData *html;
+@property(strong) NSData *snapshot;
+@property(copy) NSString *snapshotMime;
 @property(strong) NSMapTable<id<WKURLSchemeTask>,NSOperation *> *pending;
 @property(strong) WKNavigation *navigation;
 @property(weak) WBSearch *searchField;
@@ -54,8 +56,14 @@ static NSOperationQueue *wbAssetQueue(void){
     NSString *path=[self relative:url];
     NSData *data=nil;
     NSString *mime=nil;
-    if(path && [task.request.HTTPMethod isEqual:@"GET"]) {
-        if([path isEqual:_file]) {
+    if(!_file && [url.absoluteString isEqual:@"wb-preview://empty/"] && [task.request.HTTPMethod isEqual:@"GET"]) {
+        data=[@"<!doctype html>" dataUsingEncoding:NSUTF8StringEncoding];
+        mime=@"text/html; charset=utf-8";
+    } else if(path && [task.request.HTTPMethod isEqual:@"GET"]) {
+        if(_picture && [path isEqual:_file] && [url.query isEqual:@"wb-picture"]) {
+            data=_snapshot;
+            mime=_snapshotMime;
+        } else if([path isEqual:_file]) {
 #ifdef WB_FIXTURES
             if(testing && self.failNext) {
                 self.failNext=NO;
@@ -65,7 +73,7 @@ static NSOperationQueue *wbAssetQueue(void){
 #endif
             data=_html;
             mime=@"text/html; charset=utf-8";
-        } else {
+        } else if(!_picture) {
             NSString *ext=path.pathExtension.lowercaseString;
             UTType *type=[UTType typeWithFilenameExtension:ext];
             if([ext isEqual:@"css"]) mime=@"text/css";
@@ -226,21 +234,53 @@ bool wb_fixture_preview_colors(void *ptr,uint32_t bg,uint32_t fg){
 }
 #endif
 
-bool wb_preview(void *ptr,const char *directory,const char *file,const char *contents,bool picture) {
+typedef struct { const uint8_t *bytes; size_t len; const void *owner; } WBPreviewBuffer;
+extern void wb_release_preview(const void *owner);
+static NSData *wbPreviewData(WBPreviewBuffer buffer) {
+    if(!buffer.owner) return nil;
+    if(!buffer.len) {
+        wb_release_preview(buffer.owner);
+        return NSData.data;
+    }
+    return [[NSData alloc] initWithBytesNoCopy:(void *)buffer.bytes length:buffer.len
+        deallocator:^(void *bytes, NSUInteger length) { wb_release_preview(buffer.owner); }];
+}
+void wb_clear_preview(void *ptr) {
+    WKWebView *web=(__bridge WKWebView *)ptr;
+    WBPreview *handler=(WBPreview *)web.navigationDelegate;
+    wbInvalidateWebThumbnail(web);
+    if(!handler.file) return;
+    handler.host=nil;
+    handler.navigation=nil;
+    handler.root=handler.file=handler.link=handler.failure=nil;
+    handler.html=handler.snapshot=nil;
+    handler.snapshotMime=nil;
+    handler.loaded=handler.reportLoaded=handler.picture=handler.reportZoom=NO;
+    [web stopLoading];
+    // Blank under the same scheme. An about:blank navigation can swap the
+    // WebContent process before the next tab, even in the same WKWebView.
+    [web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"wb-preview://empty/"]]];
+}
+bool wb_preview(void *ptr,const char *directory,const char *file,WBPreviewBuffer contents,
+                WBPreviewBuffer bitmap,const char *mime) {
+    NSData *html=wbPreviewData(contents);
+    NSData *snapshot=wbPreviewData(bitmap);
+    bool picture=snapshot!=nil;
     WKWebView *web=(__bridge WKWebView *)ptr;
     WBPreview *handler=(WBPreview *)web.navigationDelegate;
     NSString *root=[NSString stringWithUTF8String:directory];
     NSString *path=[NSString stringWithUTF8String:file];
-    size_t length=strlen(contents);
     if(!picture && !handler.picture && (handler.loaded || handler.navigation) && [handler.root isEqual:root] &&
-       [handler.file isEqual:path] && handler.html.length==length &&
-       (!length || !memcmp(handler.html.bytes,contents,length))) return true;
+       [handler.file isEqual:path] && [handler.html isEqualToData:html]) return true;
+    wbInvalidateWebThumbnail(web);
     handler.picture=picture;
     handler.reportZoom=NO;
     handler.zoomPercent=0;
     handler.root=root;
     handler.file=path;
-    handler.html=[NSData dataWithBytes:contents length:length];
+    handler.html=html;
+    handler.snapshot=snapshot;
+    handler.snapshotMime=mime ? [NSString stringWithUTF8String:mime] : nil;
     handler.link=nil;
     handler.loaded=handler.reportLoaded=NO;
     handler.navigation=nil;

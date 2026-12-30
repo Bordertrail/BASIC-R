@@ -26,6 +26,7 @@ pub(crate) fn watch_termination() -> bool {
             return true;
         }
         PENDING.set(true);
+        crate::quick_terminal::wake();
         false
     })
 }

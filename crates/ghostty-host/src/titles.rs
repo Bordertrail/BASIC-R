@@ -524,6 +524,36 @@ pub fn check_updates(fallback: bool) -> Result<(), UpdateError> {
         _ => Err(UpdateError::Framework),
     }
 }
+pub fn set_action_wakeup(wake: extern "C" fn()) {
+    unsafe extern "C" {
+        fn wb_set_action_wakeup(wake: extern "C" fn());
+    }
+    unsafe { wb_set_action_wakeup(wake) }
+}
+pub fn watch_activity(w: &Window, signal: impl Fn(bool) + Send + Sync + 'static) {
+    type Wake = Box<dyn Fn(bool) + Send + Sync>;
+    extern "C" fn notify(ctx: *mut c_void, event: u8) {
+        let ptr = ctx.cast::<Wake>();
+        // The single native owner invokes the callback on the AppKit thread
+        // and releases exactly once, including if the window didn't attach.
+        if event == 2 {
+            unsafe { drop(Box::from_raw(ptr)) }
+        } else {
+            unsafe { (&*ptr)(event == 1) }
+        }
+    }
+    unsafe extern "C" {
+        fn wb_watch_activity(
+            ptr: *mut c_void,
+            ctx: *mut c_void,
+            notify: extern "C" fn(*mut c_void, u8),
+        );
+    }
+    if let Some(ptr) = host(w) {
+        let context: Box<Wake> = Box::new(Box::new(signal));
+        unsafe { wb_watch_activity(ptr, Box::into_raw(context).cast(), notify) }
+    }
+}
 pub fn next_action() -> Option<AppCommand> {
     use AppCommand::*;
     Some(match unsafe { wb_next_action() } {

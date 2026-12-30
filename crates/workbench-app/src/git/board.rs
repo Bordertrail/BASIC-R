@@ -79,7 +79,7 @@ impl Board {
     }
     pub fn new(filter: Pane, field: Pane) -> Self {
         filter.plain_field();
-        filter.set_query(tr("筛选本地与远程分支"), Some(""));
+        filter.initial_query(tr("筛选本地与远程分支"));
         Self {
             branches: vec![],
             columns: std::array::from_fn(|_| ListState::new(0, ListAlignment::Top, px(140.))),

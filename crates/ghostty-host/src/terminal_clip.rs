@@ -80,8 +80,11 @@ unsafe extern "C" fn receive(
         request.text.push_str(value);
         return;
     }
-    if mime.starts_with("image/") && len > 0 && request.image.is_none() {
-        request.image = history::thumbnail(bytes);
+    if mime.starts_with("image/") && (1..=4 * 1024 * 1024).contains(&len) && request.image.is_none()
+    {
+        // The native callback owns these bytes only for this call. Decode the
+        // bounded copy later, away from the terminal input thread.
+        request.image = Some(bytes.to_vec());
     }
     request.text.push_str(&format!("{mime} ({len} B)"));
 }

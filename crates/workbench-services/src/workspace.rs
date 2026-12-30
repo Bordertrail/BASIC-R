@@ -14,6 +14,30 @@ use workbench_core::{Layout, navigation::Position};
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 const RECENT_LIMIT: usize = 8;
 
+// Keep lock-held serialization bounded even if one terminal history or a
+// large project's expanded paths would overflow the shared state file.
+// An over-limit file is never published. Continue counting without writing
+// so diagnostics can report the exact total without including user content.
+fn write_counted(output: impl Write, value: &impl Serialize) -> io::Result<u64> {
+    struct Counted<W>(W, u64);
+    impl<W: Write> Write for Counted<W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.1 += bytes.len() as u64;
+            if self.1 <= MAX_BYTES {
+                self.0.write_all(bytes)?;
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    let mut writer = io::BufWriter::with_capacity(32 * 1024, Counted(output, 0));
+    serde_json::to_writer(&mut writer, value)?;
+    writer.flush()?;
+    Ok(writer.get_ref().1)
+}
+
 #[derive(Debug, Copy, Clone, Default, PartialEq)]
 pub struct ViewState {
     pub layout: Layout,
@@ -27,6 +51,8 @@ pub struct TerminalTab {
     pub directory: PathBuf,
     pub codex: bool,
     pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
@@ -149,6 +175,34 @@ struct Index {
     browsers: BTreeMap<PathBuf, BrowserState>,
     #[serde(default)]
     restored_stashes: BTreeMap<PathBuf, Vec<String>>,
+}
+
+/// One coherent read for selecting a recent project and restoring its view.
+pub struct Snapshot(Index);
+impl Snapshot {
+    pub fn last_available(&self) -> Option<PathBuf> {
+        self.0
+            .recent
+            .iter()
+            .rev()
+            .find(|p| p.is_dir() && p.canonicalize().is_ok_and(|real| real == **p))
+            .cloned()
+    }
+    pub fn state(&self, root: &Path) -> ViewState {
+        self.0
+            .layouts
+            .get(root)
+            .map(|s| ViewState {
+                layout: Layout::restored(s.sidebar, s.top),
+                collapsed: s.collapsed,
+            })
+            .unwrap_or_default()
+    }
+    pub fn take_project(mut self, root: &Path) -> (ViewState, Option<BrowserState>, bool) {
+        let browser = self.0.browsers.remove(root).filter(BrowserState::valid);
+        let known = browser.is_some() || self.0.recent.iter().any(|p| p == root);
+        (self.state(root), browser, known)
+    }
 }
 
 #[derive(Clone)]
@@ -303,12 +357,17 @@ impl Store {
         let _lock = self.lock()?;
         let mut index = self.read()?;
         edit(&mut index);
-        let data = serde_json::to_vec(&index)?;
-        if data.len() as u64 > MAX_BYTES {
-            return Err(Error::other("工作区记录超过大小限制"));
-        }
         let mut next = tempfile::NamedTempFile::new_in(&self.0)?;
-        next.write_all(&data)?;
+        let total = write_counted(&mut next, &index)?;
+        if total > MAX_BYTES {
+            let layouts = write_counted(io::sink(), &index.layouts)?;
+            let browsers = write_counted(io::sink(), &index.browsers)?;
+            let commands = write_counted(io::sink(), &index.commands)?;
+            let other = total - layouts - browsers - commands;
+            return Err(Error::other(format!(
+                "工作区记录超过大小限制（共 {total} 字节，布局 {layouts}，浏览和终端 {browsers}，命令 {commands}，其他 {other}），已保留原始记录"
+            )));
+        }
         next.as_file().sync_all()?;
         next.persist(self.path()).map_err(|e| e.error)?;
         File::open(&self.0)?.sync_all()
@@ -451,12 +510,11 @@ impl Store {
             .collect())
     }
 
+    pub fn snapshot(&self) -> io::Result<Snapshot> {
+        self.read().map(Snapshot)
+    }
     pub fn last_available(&self) -> io::Result<Option<PathBuf>> {
-        Ok(self
-            .recent()?
-            .into_iter()
-            .rev()
-            .find(|p| p.is_dir() && p.canonicalize().is_ok_and(|real| real == *p)))
+        Ok(self.snapshot()?.last_available())
     }
 
     pub fn restored_stashes(&self, root: &Path) -> io::Result<Vec<String>> {
@@ -494,38 +552,15 @@ impl Store {
     }
 
     pub fn save_browser(&self, root: &Path, state: BrowserState) -> io::Result<()> {
-        if !root.is_absolute() || !state.valid() {
-            return Err(Error::new(ErrorKind::InvalidInput, "无效的文件浏览记录"));
-        }
-        self.update(|index| {
-            index.browsers.insert(root.to_path_buf(), state);
-        })
+        self.save_session(root, None, Some(state), false)
     }
 
     pub fn state(&self, root: &Path) -> io::Result<ViewState> {
-        Ok(self
-            .read()?
-            .layouts
-            .get(root)
-            .map(|s| ViewState {
-                layout: Layout::restored(s.sidebar, s.top),
-                collapsed: s.collapsed,
-            })
-            .unwrap_or_default())
+        Ok(self.snapshot()?.state(root))
     }
 
     pub fn record(&self, root: &Path) -> io::Result<()> {
-        let root = root.canonicalize()?;
-        if !root.is_dir() {
-            return Err(Error::new(ErrorKind::NotADirectory, "项目目录不可用"));
-        }
-        self.update(|index| {
-            index.recent.retain(|p| p != &root);
-            index.recent.push(root);
-            if index.recent.len() > RECENT_LIMIT {
-                index.recent.remove(0);
-            }
-        })
+        self.save_session(root, None, None, true)
     }
 
     pub fn forget(&self, root: &Path) -> io::Result<()> {
@@ -541,20 +576,71 @@ impl Store {
     }
 
     pub fn save(&self, root: &Path, state: ViewState) -> io::Result<()> {
-        if !root.is_absolute() || !state.layout.sidebar.is_finite() || !state.layout.top.is_finite()
-        {
+        self.save_session(root, Some(state), None, false)
+    }
+    /// Merge a batch with the latest on-disk state while holding a single lock.
+    /// Other projects and fields omitted by this window remain untouched.
+    pub fn save_session(
+        &self,
+        root: &Path,
+        layout: Option<ViewState>,
+        browser: Option<BrowserState>,
+        opened: bool,
+    ) -> io::Result<()> {
+        if layout.is_some_and(|state| {
+            !root.is_absolute()
+                || !state.layout.sidebar.is_finite()
+                || !state.layout.top.is_finite()
+        }) {
             return Err(Error::new(ErrorKind::InvalidInput, "无效的工作区布局"));
         }
+        if browser
+            .as_ref()
+            .is_some_and(|state| !root.is_absolute() || !state.valid())
+        {
+            return Err(Error::new(ErrorKind::InvalidInput, "无效的文件浏览记录"));
+        }
+        // A directory can disappear after the open event was enqueued.
+        // That must not discard a valid checkpoint coalesced with that event.
+        let recent = opened
+            .then(|| {
+                let path = root.canonicalize()?;
+                if !path.is_dir() {
+                    return Err(Error::new(ErrorKind::NotADirectory, "项目目录不可用"));
+                }
+                Ok(path)
+            })
+            .transpose();
+        let (recent, outcome) = match recent {
+            Ok(path) => (path, Ok(())),
+            Err(error) => (None, Err(error)),
+        };
+        if layout.is_none() && browser.is_none() && recent.is_none() {
+            return outcome;
+        }
         self.update(|index| {
-            index.layouts.insert(
-                root.to_owned(),
-                Split {
-                    sidebar: state.layout.sidebar,
-                    top: state.layout.top,
-                    collapsed: state.collapsed,
-                },
-            );
-        })
+            if let Some(state) = layout {
+                index.layouts.insert(
+                    root.to_owned(),
+                    Split {
+                        sidebar: state.layout.sidebar,
+                        top: state.layout.top,
+                        collapsed: state.collapsed,
+                    },
+                );
+            }
+            if let Some(state) = browser {
+                index.browsers.insert(root.to_owned(), state);
+            }
+            if let Some(path) = recent {
+                index.recent.retain(|p| p != &path);
+                index.recent.push(path);
+                if index.recent.len() > RECENT_LIMIT {
+                    index.recent.remove(0);
+                }
+            }
+        })?;
+        outcome
     }
 }
 
@@ -799,6 +885,54 @@ mod tests {
             assert!(store.save_browser(&root, state.clone()).is_err());
         }
         assert_eq!(store.browser(&root)?.start, Some(4));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_recent_keeps_the_rest_of_the_checkpoint() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("moved");
+        let store = Store::new(base.join("state"));
+        let layout = ViewState {
+            collapsed: true,
+            ..Default::default()
+        };
+        let browser = BrowserState {
+            git_visible: true,
+            ..Default::default()
+        };
+        let error = store
+            .save_session(&root, Some(layout), Some(browser.clone()), true)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert_eq!(store.state(&root)?, layout);
+        assert_eq!(store.browser(&root)?, browser);
+        assert!(store.recent()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_state_diagnoses_fields_but_does_not_replace_the_checkpoint() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let store = Store::new(root.join("state"));
+        store.record(&root)?;
+        let previous = fs::read(store.path())?;
+        let value = "PRIVATE".repeat(MAX_BYTES as usize / 7 + 1);
+        let mut output = Vec::new();
+        assert_eq!(write_counted(&mut output, &value)?, value.len() as u64 + 2);
+        assert!(output.len() as u64 <= MAX_BYTES);
+        let error = store
+            .update(|index| {
+                index.commands.insert(root, [value, String::new()]);
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("浏览和终端") && error.contains("命令") && !error.contains("PRIVATE")
+        );
+        assert_eq!(fs::read(store.path())?, previous);
         Ok(())
     }
 

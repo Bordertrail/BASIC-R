@@ -22,4 +22,4 @@ unicode-segmentation = "=1.14.0"
 icu_properties = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 
 [features]
-startup-metrics = ["ghostty-host/startup-metrics"]
+startup-metrics = ["ghostty-host/startup-metrics", "gpui_platform_macos/workbench-metrics"]

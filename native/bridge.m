@@ -204,7 +204,9 @@ bool wb_english(void);
 #include "terminal_status.inc"
 #include "terminal_scheme.inc"
 #include "terminal_drag.inc"
+#include "overview_thumbnail.inc"
 #include "secure.inc"
+static void wbWakeWindow(NSWindow *window);
 #include "split.inc"
 #include "quick.inc"
 #include "decorations.inc"
@@ -403,7 +405,7 @@ static bool action(ghostty_app_t app, ghostty_target_s target, ghostty_action_s 
             case GHOSTTY_ACTION_SELECTION_CHANGED:[v wbSelectionChanged];return true;
             case GHOSTTY_ACTION_END_SEARCH:v.searchEnded=YES;return true;
             case GHOSTTY_ACTION_RING_BELL:wbRing(v);return true;
-            case GHOSTTY_ACTION_COMMAND_FINISHED:wbCommandFinished(v,event.action.command_finished);return true;
+            case GHOSTTY_ACTION_COMMAND_FINISHED:wbCommandFinished(v,event.action.command_finished);wbWakeWindow(v.window);return true;
             case GHOSTTY_ACTION_PRESENT_TERMINAL:if(!v.parked)v.presentRequested=WBPresentWithHighlight;return true;
             case GHOSTTY_ACTION_DESKTOP_NOTIFICATION:{
                 ghostty_action_desktop_notification_s note=event.action.desktop_notification;
@@ -421,8 +423,10 @@ static bool action(ghostty_app_t app, ghostty_target_s target, ghostty_action_s 
 #include "terminal_clip.inc"
 static void closed(void *u, bool alive) {
     WBTerminal *view = (__bridge WBTerminal *)u;
-    if (!alive && (!view.surface || ghostty_surface_process_exited(view.surface))) view.exited = YES;
-    else wbQueueBinding(view,@"close_surface");
+    if (!alive && (!view.surface || ghostty_surface_process_exited(view.surface))) {
+        view.exited=YES;
+        wbWakeWindow(view.window);
+    } else wbQueueBinding(view,@"close_surface");
 }
 extern void wb_commands_reset(void);
 extern void wb_command_entry(const char *,const char *,const char *,const char *,const char *);
@@ -796,6 +800,7 @@ static void restoreInput(WBTerminal *v);
 }
 - (void)shutdown {
     if (!_surface) return;
+    wbForgetOverviewFrame(self);
     [wbTerminalViews removeObject:self];
     [self unregisterDraggedTypes];
     self.dropProcess=0;
@@ -1388,7 +1393,7 @@ static void wb_visible_syntax(WBSourceView *text);
     self.codexAction=0;
     self.revision++;
     self.syntaxSpans=nil;
-    [(WBLineRuler *)self.enclosingScrollView.verticalRulerView rebuild];
+    [(WBLineRuler *)self.enclosingScrollView.verticalRulerView finishEdit];
     [super didChangeText];
 }
 @end
@@ -1424,11 +1429,11 @@ static NSFont *wbInterfaceFont, *wbEditorFont,*wbPaletteFont,*wbTreeFont;
 #include "search_preview.inc"
 #include "fonts.inc"
 #include "highlight.inc"
-static void wbAddLocationLinks(NSMutableAttributedString *storage,const size_t *pairs,size_t count){
+static void wbAddLocationLinks(NSMutableAttributedString *storage,const size_t *pairs,size_t count,size_t kept){
     for(size_t i=0;i<count;i++){
         size_t a=pairs[2*i],length=pairs[2*i+1];
         if(a>storage.length || length>storage.length-a || !length)continue;
-        [storage addAttribute:NSLinkAttributeName value:@(i+1) range:NSMakeRange(a,length)];
+        [storage addAttribute:NSLinkAttributeName value:@(kept+i+1) range:NSMakeRange(a,length)];
     }
 }
 void wb_task_links(void *ptr,const size_t *pairs,size_t count){
@@ -1439,13 +1444,13 @@ void wb_task_links(void *ptr,const size_t *pairs,size_t count){
     view.enclosingScrollView.rulersVisible=NO;
     [view.textStorage beginEditing];
     [view.textStorage removeAttribute:NSLinkAttributeName range:NSMakeRange(0,view.string.length)];
-    wbAddLocationLinks(view.textStorage,pairs,count);
+    wbAddLocationLinks(view.textStorage,pairs,count,0);
     [view.textStorage endEditing];
     [view scrollRangeToVisible:NSMakeRange(view.string.length,0)];
 }
 // Refresh a running task while the reader may be selecting or scrolling.
 // Both the link ranges supplied by Rust and the AppKit selection use UTF-16.
-void wb_task_output(void *ptr,const uint8_t *data,size_t len,const size_t *pairs,size_t count){
+void wb_task_output(void *ptr,size_t offset,size_t kept,const uint8_t *data,size_t len,const size_t *pairs,size_t count){
     WBSourceView *view=wb_source(ptr);
     NSScrollView *scroll=view.enclosingScrollView;
     if(!view.taskOutput){
@@ -1461,13 +1466,16 @@ void wb_task_output(void *ptr,const uint8_t *data,size_t len,const size_t *pairs
     NSColor *ink=wbEditorForeground ?: wbRGB(0xe1e5ef);
     NSMutableAttributedString *content=[[NSMutableAttributedString alloc] initWithString:text
         attributes:@{NSFontAttributeName:font, NSForegroundColorAttributeName:ink}];
-    wbAddLocationLinks(content,pairs,count);
+    wbAddLocationLinks(content,pairs,count,kept);
     NSRange selection=view.selectedRange;
     NSPoint origin=scroll.contentView.bounds.origin;
     view.taskLink=0;
-    [view.textStorage setAttributedString:content];
-    selection.location=MIN(selection.location,content.length);
-    selection.length=MIN(selection.length,content.length-selection.location);
+    if(offset>view.textStorage.length)return;
+    [view.textStorage replaceCharactersInRange:NSMakeRange(offset,view.textStorage.length-offset)
+                       withAttributedString:content];
+    NSUInteger length=view.textStorage.length;
+    selection.location=MIN(selection.location,length);
+    selection.length=MIN(selection.length,length-selection.location);
     [view setSelectedRange:selection];
     wbRestoreTaskViewport(view,origin);
 }
@@ -1566,6 +1574,7 @@ void wb_project_editor(void *ptr) {
     scroll.autohidesScrollers=YES;
     scroll.clipsToBounds=YES;
     [wb_source(ptr) enableCaretBand];
+    [(WBLineRuler *)scroll.verticalRulerView observeStorage:wb_source(ptr).textStorage];
 }
 void wb_editable(void *ptr, bool enabled) {
     wb_source(ptr).editable=enabled;
@@ -1575,6 +1584,16 @@ uint64_t wb_revision(void *ptr) {
 }
 bool wb_composing(void *ptr) {
     return wb_source(ptr).hasMarkedText;
+}
+size_t wb_text_length(void *ptr) {
+    return wb_source(ptr).textStorage.length;
+}
+#include "source_utf8.inc"
+size_t wb_copy_source(void *ptr,uint8_t *buf,size_t capacity) {
+    return wbCopyBoundedUTF8(wb_source(ptr).string,buf,capacity);
+}
+bool wb_matches_source(void *ptr,const uint8_t *expected,size_t size,size_t length) {
+    return wbSourceMatchesText(wb_source(ptr).string,expected,size,length);
 }
 void wb_read_source(void *ptr, void *context, void (*receive)(void *,const unsigned char *,size_t)) {
     NSData *data=[wb_source(ptr).string dataUsingEncoding:NSUTF8StringEncoding];
@@ -1631,6 +1650,11 @@ void *wb_editor(void) {
 - (void)seedNeedle:(NSString *)text;
 - (void)readNeedle:(NSNotification *)note;
 @end
+static char wbWebThumbnail,wbWebGeneration;
+static void wbInvalidateWebThumbnail(WKWebView *web){
+    objc_setAssociatedObject(web,&wbWebThumbnail,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(web,&wbWebGeneration,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 #include "preview.inc"
 #include "popover.inc"
 #include "document_keys.inc"
@@ -1645,7 +1669,6 @@ void *wb_web(void) {
     web.underPageBackgroundColor=[NSColor colorWithSRGBRed:.10 green:.11 blue:.14 alpha:1];
     return (__bridge_retained void *)web;
 }
-static char wbWebThumbnail,wbWebGeneration;
 void wb_load(void *ptr,const char *contents,bool useInitialSelection) {
     id view=(__bridge id)ptr;
     NSString *s=[NSString stringWithUTF8String:contents];
@@ -1653,11 +1676,14 @@ void wb_load(void *ptr,const char *contents,bool useInitialSelection) {
         WBSourceView *editor=[view documentView];
         [editor.undoManager removeAllActions];
         wb_highlight(ptr,NULL,0);
+        WBLineRuler *ruler=(WBLineRuler *)editor.enclosingScrollView.verticalRulerView;
+        ruler.loading=YES;
         editor.string=s;
+        ruler.loading=NO;
         // AppKit may substitute the first glyph's fallback face when replacing
         // all content. Start the next document with its own configured face.
         if(editor.documentFace)editor.font=editor.documentFace;
-        [(WBLineRuler *)editor.enclosingScrollView.verticalRulerView rebuild];
+        if(editor.enclosingScrollView.rulersVisible)[ruler rebuild];
         [(WBSourceView *)editor setCodexAction:0];
         [(WBSourceView *)editor setRevision:0];
         if(!useInitialSelection){
@@ -1665,8 +1691,7 @@ void wb_load(void *ptr,const char *contents,bool useInitialSelection) {
             [editor scrollRangeToVisible:NSMakeRange(0,0)];
         }
     } else {
-        objc_setAssociatedObject(view,&wbWebThumbnail,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view,&wbWebGeneration,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        wbInvalidateWebThumbnail(view);
         [(WKWebView *)view loadHTMLString:s baseURL:nil];
     }
 }
@@ -2438,13 +2463,35 @@ bool wb_insert(void *ptr,const char *path,const uint64_t *expected,const char *t
 }
 void wb_footer(void *ptr,void *out,void (*receive)(void *,const uint8_t *,size_t)){
     WBTerminal *v=(__bridge WBTerminal *)ptr;
-    NSString *screen=screenText(v);
-    if(!screen.length)return;
-    NSArray *lines=[screen componentsSeparatedByString:@"\n"];
-    NSUInteger count=MIN(6,lines.count);
-    NSString *tail=[[lines subarrayWithRange:NSMakeRange(lines.count-count,count)] componentsJoinedByString:@"\n"];
-    NSData *data=[tail dataUsingEncoding:NSUTF8StringEncoding];
-    if(data.length<=65536)receive(out,data.bytes,data.length);
+    if(!v.surface)return;
+    ghostty_surface_size_s size=ghostty_surface_size(v.surface);
+    // Usually the bottom eight physical rows cover six complete logical
+    // lines. Blank space or wrapping can put a short prompt near the top.
+    // Only then fall back to the viewport. Never read scrollback.
+    uint32_t y=size.rows>8 ? size.rows-8 : 0;
+    for(;;y=0) {
+        ghostty_selection_s range={
+            .top_left={.tag=GHOSTTY_POINT_VIEWPORT,.coord=GHOSTTY_POINT_COORD_EXACT,.x=0,.y=y},
+            .bottom_right={.tag=GHOSTTY_POINT_VIEWPORT,.coord=GHOSTTY_POINT_COORD_BOTTOM_RIGHT}
+        };
+        ghostty_text_s data={0};
+        if(!ghostty_surface_read_text(v.surface,range,&data)){
+            if(y)continue;
+            return;
+        }
+        const uint8_t *s=(const uint8_t *)data.text;
+        size_t end=data.text_len;
+        while(end && (s[end-1]=='\n' || s[end-1]=='\r')) --end;
+        size_t start=end, lines=0;
+        while(start && end-start<=65536){
+            if(s[start-1]=='\n' && ++lines==6)break;
+            --start;
+        }
+        bool complete=!y || lines==6 || end-start>65536;
+        if(complete && end>start && end-start<=65536)receive(out,s+start,end-start);
+        ghostty_surface_free_text(v.surface,&data);
+        if(complete)return;
+    }
 }
 bool wb_codex_visible(void *ptr) {
     WBTerminal *v=(__bridge WBTerminal *)ptr;
@@ -2661,8 +2708,9 @@ uint64_t wb_memory_sample(void){
 }
 bool wb_markdown_rendered(void *ptr){
     WKWebView *web = (__bridge WKWebView *)ptr;
+    WBPreview *preview = (WBPreview *)web.navigationDelegate;
     return testing && web.window && [web.URL.scheme isEqual:@"wb-preview"] && !web.loading &&
-           ![(WBPreview *)web.navigationDelegate failure];
+           preview.loaded && [web.URL.host isEqual:preview.host] && !preview.failure;
 }
 #endif
 

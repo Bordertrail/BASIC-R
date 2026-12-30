@@ -26,7 +26,7 @@ use objc2_metal::{
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+    MTLPurgeableState, MTLResource, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(target_os = "macos", test, feature = "bench-support", feature = "test-support"))]
@@ -44,6 +44,7 @@ const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shader
 const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
+const INITIAL_INSTANCE_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
@@ -60,12 +61,14 @@ pub fn new_renderer(
 pub struct InstanceBufferPool {
     buffer_size: usize,
     buffers: Vec<InstanceBuffer>,
+    last_use: Option<std::time::Instant>,
 }
 
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 2 * 1024 * 1024,
+            buffer_size: INITIAL_INSTANCE_BUFFER_SIZE,
+            last_use: None,
             buffers: Vec::new(),
         }
     }
@@ -90,7 +93,11 @@ impl InstanceBufferPool {
         device: &ProtocolObject<dyn MTLDevice>,
         unified_memory: bool,
     ) -> Result<InstanceBuffer> {
+        self.last_use = Some(std::time::Instant::now());
         if let Some(buffer) = self.buffers.pop() {
+            // All referenced instance bytes are overwritten before submission;
+            // even an Empty resource can be reused without restoring its data.
+            buffer.metal_buffer.setPurgeableState(MTLPurgeableState::NonVolatile);
             return Ok(buffer);
         }
         let options = if unified_memory {
@@ -111,15 +118,38 @@ impl InstanceBufferPool {
     }
 
     fn release(&mut self, buffer: InstanceBuffer) {
-        if buffer.size == self.buffer_size {
-            self.buffers.push(buffer)
+        // GPU completion owns the last in-flight reference. Keep enough for
+        // ordinary triple buffering, but only one oversized idle allocation.
+        let limit = ((16 * 1024 * 1024) / self.buffer_size).clamp(1, 3);
+        if buffer.size == self.buffer_size && self.buffers.len() < limit {
+            buffer.metal_buffer.setPurgeableState(MTLPurgeableState::Volatile);
+            self.buffers.push(buffer);
+        }
+        #[cfg(feature = "workbench-metrics")]
+        if metrics_enabled() {
+            eprintln!("WBMetal pool idle={} block={} bytes={}", self.buffers.len(), self.buffer_size, self.buffer_size * self.buffers.len());
         }
     }
+
+    fn trim_if_idle(&mut self) {
+        // Shared by the entire application. Occluding one window must not
+        // evict the buffers used to draw another window or a live resize.
+        if self.last_use.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2)) {
+            self.reset(INITIAL_INSTANCE_BUFFER_SIZE);
+        }
+    }
+}
+
+#[cfg(feature = "workbench-metrics")]
+pub fn metrics_enabled() -> bool {
+    static METRICS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *METRICS.get_or_init(|| std::env::var_os("WB_GPU_METRICS").is_some())
 }
 
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
+    parked_extent: Option<CGSize>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
     presents_with_transaction: bool,
@@ -196,7 +226,11 @@ impl MetalRenderer {
         // Support direct-to-display rendering if the window is not transparent
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
-        layer.setMaximumDrawableCount(3);
+        #[cfg(feature = "workbench-metrics")]
+        let drawable_count = if std::env::var("WB_DRAWABLE_LIMIT").as_deref() == Ok("2") { 2 } else { 3 };
+        #[cfg(not(feature = "workbench-metrics"))]
+        let drawable_count = 3;
+        layer.setMaximumDrawableCount(drawable_count);
         // Allow texture reading for visual tests and UI automation screenshots
         // (captures without ScreenCaptureKit). Only debug builds pay the
         // presentation cost, even when `test-support` is compiled in.
@@ -407,6 +441,7 @@ impl MetalRenderer {
             depth_write_state,
             depth_test_state,
             depth_texture: None,
+            parked_extent: None,
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
@@ -442,9 +477,49 @@ impl MetalRenderer {
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        if let Some(layer) = &self.layer {
-            layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));
+        let extent = CGSize::new(size.width.0 as f64, size.height.0 as f64);
+        if self.parked_extent.is_some() {
+            // Backing scale, screen and size can all change while minimized.
+            self.parked_extent = Some(extent);
+        } else if let Some(layer) = &self.layer {
+            layer.setDrawableSize(extent);
         }
+    }
+
+    /// BASIC-R: only called after continuous full occlusion. No current
+    /// drawable is acquired and the system keeps the last presented image.
+    #[cfg(target_os = "macos")]
+    pub fn park_drawables(&mut self) {
+        let Some(layer) = &self.layer else { return };
+        if self.parked_extent.is_some() { return; }
+        #[cfg(feature = "workbench-metrics")]
+        if std::env::var_os("WB_KEEP_DRAWABLES").is_some() { return; }
+        let extent = layer.drawableSize();
+        if extent.width < 2. || extent.height < 2. { return; }
+        self.parked_extent = Some(extent);
+        self.depth_texture = None;
+        self.instance_buffer_pool.lock().trim_if_idle();
+        layer.setDrawableSize(CGSize::new(1., 1.));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn restore_drawables(&mut self) -> bool {
+        if let Some(extent) = self.parked_extent.take() {
+            if let Some(layer) = &self.layer { layer.setDrawableSize(extent); }
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "workbench-metrics")]
+    pub fn trace_visibility(&self, window: isize, state: &str, key: bool, minimized: bool) {
+        if !metrics_enabled() { return; }
+        let Some(layer) = &self.layer else { return };
+        let size = layer.drawableSize();
+        let pool = self.instance_buffer_pool.lock();
+        eprintln!("WBMetal window={window} layer={:p} state={state} key={key} minimized={minimized} scale={} size={}x{} limit={} idle={} bytes={}",
+            self.layer_ptr(), layer.contentsScale(), size.width, size.height, layer.maximumDrawableCount(),
+            pool.buffers.len(), pool.buffer_size * pool.buffers.len());
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
@@ -459,6 +534,7 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        if self.parked_extent.is_some() { return; }
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -485,6 +561,14 @@ impl MetalRenderer {
         // The drawable was sized when the layer handed it out, which can be
         // before a resize the layer has since taken.
         let texture = drawable.texture();
+        #[cfg(feature = "workbench-metrics")]
+        if metrics_enabled() {
+            let surface = texture.iosurface();
+            eprintln!("WBMetal layer={:p} drawable={} surface={} size={}x{} bytes={} scale={} limit={}",
+                self.layer_ptr(), drawable.drawableID(), surface.as_ref().map_or(0, |s| s.id()),
+                texture.width(), texture.height(), surface.as_ref().map_or_else(|| texture.allocatedSize(), |s| s.alloc_size()),
+                layer.contentsScale(), layer.maximumDrawableCount());
+        }
         let viewport_size: Size<DevicePixels> = size(
             (texture.width() as i32).into(),
             (texture.height() as i32).into(),
@@ -574,14 +658,74 @@ impl MetalRenderer {
             .layer
             .clone()
             .ok_or_else(|| anyhow::anyhow!("render_to_image requires a layer-backed renderer"))?;
-        let viewport_size = layer.drawableSize();
+        let viewport_size = self.parked_extent.unwrap_or_else(|| layer.drawableSize());
         let viewport_size: Size<DevicePixels> = size(
             (viewport_size.width.ceil() as i32).into(),
             (viewport_size.height.ceil() as i32).into(),
         );
         // Taking a drawable would cost the window one of its few drawables,
         // so render into a texture we own.
-        self.render_offscreen(scene, viewport_size)
+        self.render_offscreen(scene, viewport_size, 0)
+    }
+
+    /// Render in the original coordinate system, including text, paths and
+    /// scissors. Filter on the GPU before CPU readback, never on the drawable.
+    #[cfg(target_os = "macos")]
+    pub fn render_thumbnail(&mut self, scene: &Scene, max_width: u32) -> Result<(RgbaImage, [u32; 2])> {
+        let layer = self.layer.as_ref().context("thumbnail requires a layer")?;
+        let viewport = self.parked_extent.unwrap_or_else(|| layer.drawableSize());
+        let width = viewport.width.ceil() as i32;
+        let height = viewport.height.ceil() as i32;
+        let image = objc2::rc::autoreleasepool(|_| {
+            self.render_offscreen(scene, size(width.into(), height.into()), max_width)
+        })?;
+        Ok((image, [width as u32, height as u32]))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn scaled_readback(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        source: &ProtocolObject<dyn MTLTexture>,
+        max_width: u32,
+    ) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+        use objc2::{msg_send, rc::Allocated, runtime::{AnyClass, AnyObject, Bool}};
+        #[link(name = "MetalPerformanceShaders", kind = "framework")]
+        unsafe extern "C" {
+            fn MPSSupportsMTLDevice(device: *const AnyObject) -> Bool;
+        }
+        let width = max_width as usize;
+        if width == 0 || width >= source.width() {
+            return None;
+        }
+        // SAFETY: device is a live id<MTLDevice>. Older Macs can still use
+        // the original full readback when MPS is unavailable.
+        if !unsafe { MPSSupportsMTLDevice(Retained::as_ptr(&self.device).cast()) }.as_bool() {
+            return None;
+        }
+        let class = AnyClass::get(c"MPSImageLanczosScale")?;
+        let height = ((source.height() * width + source.width() / 2) / source.width()).max(1);
+        let descriptor = MTLTextureDescriptor::new();
+        // SAFETY: positive dimensions bounded by the source texture.
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(source.pixelFormat());
+        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+        descriptor.setStorageMode(source.storageMode());
+        let target = self.device.newTextureWithDescriptor(&descriptor)?;
+        // SAFETY: MPSImageLanczosScale is an MPSUnaryImageKernel, encoding
+        // into the same device and command buffer after the render pass.
+        // Its default transform fits the entire image into the destination.
+        unsafe {
+            let allocated: Allocated<AnyObject> = msg_send![class, alloc];
+            let scale: Option<Retained<AnyObject>> = msg_send![allocated, initWithDevice: &*self.device];
+            let scale = scale?;
+            let _: () = msg_send![&*scale, encodeToCommandBuffer: command_buffer,
+                sourceTexture: source, destinationTexture: &*target];
+        }
+        Some(target)
     }
 
     /// Renders a scene to an image without requiring a window or CAMetalLayer.
@@ -600,13 +744,18 @@ impl MetalRenderer {
 
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
-        objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, size))
+        objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, size, 0))
     }
 
     /// Renders a scene into a new offscreen texture of `size` and reads it
     /// back, without presenting anything.
     #[cfg(any(target_os = "macos", test, feature = "bench-support", feature = "test-support"))]
-    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
+    fn render_offscreen(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+        _max_width: u32,
+    ) -> Result<RgbaImage> {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
         }
@@ -633,6 +782,10 @@ impl MetalRenderer {
             .context("allocating offscreen render target")?;
 
         let command_buffer = self.render_frame(scene, &target_texture, size)?;
+        #[cfg(target_os = "macos")]
+        let target_texture = self
+            .scaled_readback(&command_buffer, &target_texture, _max_width)
+            .unwrap_or(target_texture);
 
         // Managed textures require an explicit blit synchronize before the CPU
         // can read back the rendered data. Without this, get_bytes returns
@@ -1533,7 +1686,7 @@ impl InstanceBufferWriter {
 
     fn grow(&mut self, required: usize) -> Result<()> {
         let mut pool = self.pool.lock();
-        let buffer_size = (pool.buffer_size * 2)
+        let buffer_size = (pool.buffer_size.max(self.current.size) * 2)
             .max(required.next_power_of_two())
             .min(MAX_INSTANCE_BUFFER_SIZE);
         anyhow::ensure!(

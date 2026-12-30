@@ -2,6 +2,7 @@ static bool wbQueueBinding(WBTerminal *v,NSString *binding){
     if(!binding||!v||!v.supportsHostActions||v.window.firstResponder!=v||v.hostActions.count>=64)return false;
     if(!v.hostActions)v.hostActions=[NSMutableArray array];
     [v.hostActions addObject:binding];
+    wbWakeWindow(v.window);
     return true;
 }
 static char wbFindWake;

@@ -26,6 +26,17 @@ impl Format {
         }
     }
     pub fn render(self, source: String, english: bool) -> Option<String> {
+        self.render_if(source, english, || true)
+    }
+    pub fn render_if(
+        self,
+        source: String,
+        english: bool,
+        current: impl Fn() -> bool,
+    ) -> Option<String> {
+        if !current() {
+            return None;
+        }
         if self == Self::Html {
             return Some(source);
         }
@@ -39,6 +50,10 @@ impl Format {
         }
         static PARSER: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let guard = PARSER.lock().ok()?;
+        // The previous request may have been superseded while waiting for cmark.
+        if !current() {
+            return None;
+        }
         // SAFETY: cmark takes a counted source buffer and returns either null
         // or owned, NUL-terminated UTF-8. Release with cmark's own allocator.
         let fragment = unsafe {
@@ -51,7 +66,7 @@ impl Format {
             text?
         };
         drop(guard);
-        Some(outline(&fragment, english))
+        current().then(|| outline(&fragment, english))
     }
 }
 
@@ -136,6 +151,22 @@ pub fn stream_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn markdown_skips_stale_requests_and_releases_parser() {
+        for stop in 1..=3 {
+            let checks = std::cell::Cell::new(0);
+            let stale = Format::Markdown.render_if("# 旧的内容".into(), false, || {
+                let n = checks.get() + 1;
+                checks.set(n);
+                n < stop
+            });
+            assert!(stale.is_none());
+            assert_eq!(checks.get(), stop);
+        }
+        let html = Format::Markdown.render("# 新的内容".into(), false).unwrap();
+        assert!(html.contains("新的内容"));
+    }
+
     #[test]
     fn streaming_cancel_and_empty() {
         let folder = tempfile::tempdir().unwrap();

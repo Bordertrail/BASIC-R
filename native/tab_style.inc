@@ -44,6 +44,7 @@ static NSArray *wbTabOrder(NSWindow *w){return [w.tabbedWindows valueForKey:@"wi
             receiver.pendingOrder=order;
             receiver.requested=[order indexOfObject:@(self.owner.windowNumber)]+1;
             receiver.pending=4;
+            wbWakeWindow(receiver.owner);
         }
     });
 }
@@ -51,6 +52,7 @@ static NSArray *wbTabOrder(NSWindow *w){return [w.tabbedWindows valueForKey:@"wi
     if(![_snapshot isEqual:wbTabOrder(_owner)])return;
     _pendingOrder=_snapshot;
     _pending=10+sender.tag;
+    wbWakeWindow(_owner);
     [sender.enclosingMenuItem.menu cancelTracking];
 }
 - (void)choose:(NSMenuItem *)sender {
@@ -62,10 +64,12 @@ static NSArray *wbTabOrder(NSWindow *w){return [w.tabbedWindows valueForKey:@"wi
     receiver.pendingOrder=_snapshot;
     receiver.requested=[_snapshot indexOfObject:@(_owner.windowNumber)]+1;
     receiver.pending=sender.tag;
+    wbWakeWindow(receiver.owner);
 }
 - (void)unzoom:(id)sender {
     _pendingOrder=wbTabOrder(_owner);
     _pending=5;
+    wbWakeWindow(_owner);
 }
 @end
 static NSView *wbSwatches(WBTabStyle *style){

@@ -52,7 +52,7 @@ impl Drop for DragImage {
 
 /// Unlike a GPUI focus handle this identity survives reattachment. A weak
 /// reference cannot keep a closed terminal or replaced service alive.
-pub struct ViewIdentity(std::rc::Weak<OwnedView>);
+pub struct ViewIdentity(std::rc::Weak<PaneView>);
 impl ViewIdentity {
     pub fn matches(&self, pane: &Pane) -> bool {
         self.0.ptr_eq(&Rc::downgrade(&pane.owner))
@@ -61,7 +61,7 @@ impl ViewIdentity {
 
 // Keep the surface, its PTY and runtime alive while old frame handles drain.
 pub struct Transfer {
-    owner: Rc<OwnedView>,
+    owner: Rc<PaneView>,
     titles: titles::Titles,
     smoke: bool,
     runtime: Rc<Runtime>,

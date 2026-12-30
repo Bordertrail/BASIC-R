@@ -214,10 +214,63 @@ impl Workbench {
                 directory: self.session.root.clone(),
                 codex: true,
                 session: (id == 0).then(|| "01234567-89ab-cdef-0123-456789abcdef".into()),
+                note: None,
             })
             .into();
     }
     pub(crate) fn probe_failed_launch(&mut self, n: u32, w: &mut Window, cx: &mut Context<Self>) {
+        if (3..=7).contains(&n) {
+            const LONG: &str = "一二三四五六七八九👩🏽‍💻测试";
+            let expected = match n {
+                4 | 5 => Some(LONG),
+                6 => Some("新备注"),
+                _ => None,
+            };
+            assert_eq!(self.active, 0);
+            assert_eq!(self.terminals.tabs[0].note, None);
+            assert_eq!(self.terminals.tabs[1].note.as_deref(), expected);
+            let (short, full) = self.terminals.labels.title(&self.terminals.tabs[1], None);
+            assert_eq!(full.as_deref(), expected);
+            if expected == Some(LONG) {
+                assert_eq!(short.as_ref(), "一二三四五六七八九👩🏽‍💻…");
+            }
+            assert!(self.terminals.note_answer.is_none());
+            if n < 7 {
+                self.terminals.note_answer = Some(match n {
+                    3 => Some(LONG),
+                    4 => None,
+                    5 => Some("新备注"),
+                    _ => Some("   "),
+                });
+                let scroll = self.terminals.scroll.clone();
+                w.defer(cx, move |w, cx| {
+                    // The previous edit may have changed the tab width while occluded.
+                    w.refresh();
+                    w.draw(cx).clear(cx);
+                    let position = scroll.bounds_for_item(1).unwrap().center() + scroll.offset();
+                    w.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button: MouseButton::Right,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    w.dispatch_event(
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: MouseButton::Right,
+                            position,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                });
+                return;
+            }
+            eprintln!("Codex note inactive=true add=true cancel=true edit=true clear=true");
+        }
         match n {
             1 => crate::fixture::control("恢复项目 Codex 会话", w, cx),
             2 => {
@@ -245,7 +298,7 @@ impl Workbench {
                 self.engine
                     .fixture_screenshot(&self.filter, c"codex-unavailable");
             }
-            3 => {
+            7 => {
                 self.add_terminal(false, Launch::New, w, cx);
                 self.reorder_terminal(0, 3, cx);
                 assert_eq!(self.terminals.tabs[self.active].id, 3);
@@ -257,7 +310,7 @@ impl Workbench {
                 let primary = self.terminals.tabs.iter().position(|t| t.id == 0).unwrap();
                 self.switch_terminal(primary, w, cx);
             }
-            5 => {
+            9 => {
                 assert!(self.terminals.retry_pending.is_none());
                 assert!(
                     self.shells[self.active].needs_launch()
@@ -272,7 +325,7 @@ impl Workbench {
                 );
                 crate::fixture::control("新建 Codex 会话", w, cx);
             }
-            6 => {
+            10 => {
                 assert!(self.current_codex() && self.deck().is_some());
                 self.retry_tab(0, false, w, cx);
                 assert!(self.terminals.tabs[self.active].session.is_none());
@@ -280,7 +333,7 @@ impl Workbench {
                 assert_ne!(self.browser.error.as_deref(), Some(failure(true)));
                 eprintln!("CLI launch error_in_detail=true cleared=true");
             }
-            7..=80 => {
+            11..=84 => {
                 let deck = &self.shells[self.active];
                 if self.verified && deck.session_footer().is_some() && deck.ready() {
                     let snapshot = self.terminal_snapshot();
@@ -293,7 +346,7 @@ impl Workbench {
                     self.remove_terminal(3, w, cx);
                     assert!(self.shells.len() == 1 && self.current_codex());
                     w.remove_window();
-                } else if n == 80 {
+                } else if n == 84 {
                     eprintln!(
                         "CLI launch failed verified={} ready={} footer={}",
                         self.verified,

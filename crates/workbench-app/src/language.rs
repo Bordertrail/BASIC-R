@@ -528,6 +528,10 @@ fn english(label: &'static str) -> &'static str {
         "检查窗口…" => "Review Windows…",
         "关闭标签页？" => "Close Tab?",
         "Codex 会话…" => "Codex Sessions…",
+        "添加备注…" => "Add Note…",
+        "编辑备注…" => "Edit Note…",
+        "Codex 标签备注" => "Codex Tab Note",
+        "输入备注，留空可清除" => "Enter a note or leave blank to clear",
         "Ghostty 官方文档" => "Upstream Ghostty Documentation",
         "BASIC-R 已使用此快捷键，请试试其他组合。" => {
             "This shortcut is already used by BASIC-R. Try another combination."

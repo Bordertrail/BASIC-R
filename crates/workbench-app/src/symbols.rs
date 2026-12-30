@@ -4,7 +4,7 @@ mod outline;
 #[cfg(debug_assertions)]
 mod syntax_probe;
 
-use workbench_services::syntax::environment::{Environment, is_environment};
+use workbench_services::syntax::environment::{Environment, ExampleKeys, is_environment};
 use workbench_services::syntax::{MAX_BYTES, Symbol, Syntax};
 
 #[derive(Default)]
@@ -13,6 +13,7 @@ pub(super) struct Highlight {
     parsed: Option<(PathBuf, workbench_services::syntax::ParseCache)>,
     revision: u64,
     report: Environment,
+    examples: ExampleKeys,
     path: Option<PathBuf>,
     visible: Vec<usize>,
     filter: String,
@@ -42,6 +43,7 @@ impl Workbench {
             .filter(|d| is_environment(&d.path))
             .map(|d| d.path.clone());
         if self.syntax.path != file {
+            self.syntax.examples = Default::default();
             self.syntax.path = file;
             self.syntax.expanded = false;
             self.syntax.filter.clear();
@@ -62,22 +64,13 @@ impl Workbench {
         let Some(lang) = Syntax::detect(&doc.path) else {
             return;
         };
-        let Some(text) = self.source.text() else {
-            return;
-        };
         let env = self.syntax.path.clone();
         let root = self.session.root.clone();
-        if env.is_none() && text.len() > MAX_BYTES {
+        if env.is_none() && self.source.text_length() > MAX_BYTES {
             self.syntax.parsed = None;
             self.source.highlight(&[]);
             return;
         }
-        let mut cache = self
-            .syntax
-            .parsed
-            .as_ref()
-            .map(|(_, cache)| cache.clone())
-            .unwrap_or_default();
         let generation = self.syntax.generation;
         let revision = self.source.revision();
         let path = doc.path.clone();
@@ -90,22 +83,51 @@ impl Workbench {
                         45
                     }))
                     .await;
-                if !this
-                    .update(cx, |s, _| s.syntax.generation == generation)
-                    .unwrap_or(false)
-                {
-                    return;
-                }
             }
-            let ((result, report), cache) = cx
+            // A superseded revision never crosses the UTF-8 bridge. Defer
+            // copying the previous tree until this job can actually run.
+            let Some((text, mut cache, mut examples)) = this
+                .update(cx, |s, _| {
+                    if s.syntax.generation != generation || s.source.revision() != revision {
+                        return None;
+                    }
+                    if s.source.composing() {
+                        s.editor.revision = u64::MAX;
+                        return None;
+                    }
+                    let text = if env.is_some() {
+                        // The environment panel still needs all keys even
+                        // above the syntax-painting limit.
+                        s.source.text()?
+                    } else if let Some(text) = s.source.bounded_source(MAX_BYTES) {
+                        text
+                    } else {
+                        s.syntax.parsed = None;
+                        s.source.highlight(&[]);
+                        return None;
+                    };
+                    let cache = s
+                        .syntax
+                        .parsed
+                        .as_ref()
+                        .map(|(_, cache)| cache.clone())
+                        .unwrap_or_default();
+                    Some((text, cache, s.syntax.examples.clone()))
+                })
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            let ((result, report), cache, examples) = cx
                 .background_executor()
                 .spawn(async move {
                     let data = if let Some(file) = env {
-                        Environment::analyze(&root, &file, &text)
+                        Environment::analyze_cached(&root, &file, &text, &mut examples)
                     } else {
                         (lang.update(&text, &mut cache), Environment::default())
                     };
-                    (data, cache)
+                    (data, cache, examples)
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
@@ -125,11 +147,25 @@ impl Workbench {
                 s.syntax.revision = revision;
                 s.syntax.symbols = result.symbols.into();
                 s.syntax.report = report;
+                s.syntax.examples = examples;
                 s.syntax.refilter();
                 cx.notify();
             });
         })
         .detach();
+    }
+    pub(super) fn refresh_example(
+        &mut self,
+        batch: &workbench_services::watch::Changes,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = &self.syntax.path {
+            let example = path.with_file_name(".env.example");
+            if *path != example && batch.affects(&example) {
+                self.syntax.examples = Default::default();
+                self.schedule_highlight(cx);
+            }
+        }
     }
     pub(super) fn jump_symbol(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.act(Op::Escape, w, cx);
@@ -138,7 +174,7 @@ impl Workbench {
         }
         if let Some(symbol) = self.syntax.symbols.get(index) {
             self.source.view.focus_handle(cx).focus(w, cx);
-            self.jump_in_source(symbol.location, 0);
+            self.jump_in_source(symbol.location, 0, cx);
         }
     }
 }
@@ -182,7 +218,7 @@ impl Workbench {
         }
         if let Some(symbol) = self.syntax.symbols.get(index) {
             self.source.view.focus_handle(cx).focus(w, cx);
-            self.jump_in_source(symbol.location, symbol.name.encode_utf16().count());
+            self.jump_in_source(symbol.location, symbol.name.encode_utf16().count(), cx);
         }
     }
     pub(super) fn environment_panel(&self, cx: &Context<Self>) -> Div {

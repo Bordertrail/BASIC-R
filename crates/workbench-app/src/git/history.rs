@@ -85,9 +85,9 @@ impl Timeline {
         self.error = None;
         self.preview_error = false;
         self.selected = None;
-        self.paths.clear();
+        self.paths = Vec::new();
         self.file = None;
-        self.diff.clear();
+        self.diff = String::new();
         self.truncated = false;
     }
     pub(super) fn reset(&mut self) {
@@ -101,7 +101,7 @@ impl Timeline {
     }
     pub fn new(field: Pane) -> Self {
         field.plain_field();
-        field.set_query(tr("搜索提交"), Some(""));
+        field.initial_query(tr("搜索提交"));
         Self {
             field,
             data: History::default(),

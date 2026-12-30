@@ -5,13 +5,34 @@ use std::sync::{
 };
 
 #[derive(Default, Clone)]
-pub struct ReadToken(Arc<AtomicBool>);
+pub struct ReadToken {
+    cancelled: Arc<AtomicBool>,
+    page: Option<Arc<AtomicBool>>,
+}
 impl ReadToken {
+    // Completion is local to one stdout reader. A caller may reuse its
+    // cancellation token for subsequent lookups and previews.
+    pub(super) fn for_page(&self) -> Self {
+        Self {
+            cancelled: self.cancelled.clone(),
+            page: Some(Arc::default()),
+        }
+    }
+    pub(super) fn finish_page(&self) {
+        if let Some(done) = &self.page {
+            done.store(true, Ordering::Release)
+        }
+    }
+    pub(super) fn page_ready(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|done| done.load(Ordering::Acquire))
+    }
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release)
+        self.cancelled.store(true, Ordering::Release)
     }
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
     pub(super) fn check(&self) -> Result<()> {
         if self.cancelled() {
@@ -121,6 +142,7 @@ fn stream_records(
                 }
                 entries.push(entry);
                 if entries.len() >= limit {
+                    token.finish_page();
                     break;
                 }
             }
@@ -137,7 +159,6 @@ fn stream_records(
             fields += 1;
         }
     }
-    std::io::copy(&mut reader, &mut std::io::sink())?;
     Ok(entries)
 }
 
@@ -201,14 +222,15 @@ impl File {
         if limit == 0 {
             return Ok(vec![]);
         }
-        let reader_token = token.clone();
+        let page = token.for_page();
+        let reader_token = page.clone();
         let query = query.to_owned();
         execute_with(
             &self.root,
             &args,
             None,
             &[0],
-            Some(token),
+            Some(&page),
             move |stdout| stream_records(stdout, &query, limit, &reader_token),
             |_| &[],
         )

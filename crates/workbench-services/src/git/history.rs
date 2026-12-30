@@ -72,9 +72,14 @@ fn record_fields<'a>(line: &'a [u8], query: &Needle) -> Option<[&'a str; 6]> {
     .then_some(decoded)
 }
 // Keep one record and the matching page, even if the full log is many
-// times the normal command output budget. Continue draining the pipe so
-// an otherwise successful git log does not exit with SIGPIPE.
-fn filter_log(stream: impl Read, query: &str, limit: usize) -> Result<Vec<u8>> {
+// times the normal command output budget. Once the next match proves
+// there's another page, the process owner can stop this read-only log.
+fn filter_log(
+    stream: impl Read,
+    query: &str,
+    limit: usize,
+    token: &file::ReadToken,
+) -> Result<Vec<u8>> {
     use std::io::{BufRead, BufReader};
     let mut reader = BufReader::with_capacity(65536, stream);
     let mut out = vec![];
@@ -100,7 +105,7 @@ fn filter_log(stream: impl Read, query: &str, limit: usize) -> Result<Vec<u8>> {
             out.extend_from_slice(&row);
             matches += 1;
             if matches > limit {
-                std::io::copy(&mut reader, &mut std::io::sink())?;
+                token.finish_page();
                 break;
             }
         }
@@ -187,13 +192,15 @@ impl Repository {
             execute(&self.root, &args, None, &[0], Some(token), LIMIT)?
         } else {
             let needle = query.to_owned();
+            let page = token.for_page();
+            let reader = page.clone();
             execute_with(
                 &self.root,
                 &args,
                 None,
                 &[0],
-                Some(token),
-                move |stdout| filter_log(stdout, &needle, limit),
+                Some(&page),
+                move |stdout| filter_log(stdout, &needle, limit, &reader),
                 Vec::as_slice,
             )?
             .0
@@ -571,10 +578,33 @@ mod history_parity {
         let matches = record("b", "", "late 提交", "")
             + &record("c", "", "late 提交", "")
             + &record("d", "", "late 提交", "");
-        let filtered = filter_log(input.chain(matches.as_bytes()), "LATe", 1).unwrap();
+        let filtered = filter_log(
+            input.chain(matches.as_bytes()),
+            "LATe",
+            1,
+            &file::ReadToken::default(),
+        )
+        .unwrap();
         assert_eq!(filtered.split(|&c| c == b'\n').count(), 3);
         let page = parse(&filtered, "late", 1);
         assert!(page.more && page.entries.len() == 1 && page.entries[0].id == "b".repeat(40));
+    }
+    #[test]
+    fn filtered_page_stops_before_the_tail_without_cancelling_sibling_reads() {
+        struct Unread;
+        impl Read for Unread {
+            fn read(&mut self, _: &mut [u8]) -> Result<usize> {
+                panic!("read past the requested page")
+            }
+        }
+        let bytes = record("b", "", "matches", "") + &record("c", "", "matches", "");
+        let token = file::ReadToken::default();
+        let page = token.for_page();
+        let out = filter_log(bytes.as_bytes().chain(Unread), "matches", 1, &page).unwrap();
+        assert_eq!(out, bytes.as_bytes());
+        assert!(page.page_ready() && !token.page_ready() && !token.cancelled());
+        token.cancel();
+        assert!(page.cancelled());
     }
     #[test]
     fn merge_connectors_and_page_order() {
@@ -636,8 +666,12 @@ mod history_parity {
         assert!(r.subject.is_empty());
         assert_eq!(r.refs, "tag: 中文");
         assert_eq!(r.author, "岑 Test");
-        assert!(filter_log(data.as_slice(), "�", 1).unwrap().is_empty());
-        let matched = filter_log(data.as_slice(), "中文", 1).unwrap();
+        assert!(
+            filter_log(data.as_slice(), "�", 1, &file::ReadToken::default())
+                .unwrap()
+                .is_empty()
+        );
+        let matched = filter_log(data.as_slice(), "中文", 1, &file::ReadToken::default()).unwrap();
         assert_eq!(parse(&matched, "中文", 1).entries.len(), 1);
         assert!(record_fields(b"x\0bad\0a\0b\0c\0d\0", &Needle::new("")).is_none());
     }

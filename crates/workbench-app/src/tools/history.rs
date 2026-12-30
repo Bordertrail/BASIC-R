@@ -112,7 +112,7 @@ impl Workbench {
                                 t.context_status = None;
                                 t.history[i].error = error;
                                 t.archive = Some(i);
-                                t.show(log);
+                                t.show(Arc::new(log));
                             }
                         }
                     }

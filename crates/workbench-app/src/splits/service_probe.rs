@@ -938,7 +938,24 @@ exit 7
                     self.act(run(0, Choose), w, cx);
                 }
                 41 => {
-                    if t.role != Some(0) || t.displayed_role().is_some() || !retained() {
+                    if t.role != Some(0) || t.displayed_role().is_some() {
+                        return false;
+                    }
+                    if !retained() {
+                        // Opening Find on the adjacent terminal can resize
+                        // both PTYs. Check the same PID and isolation before
+                        // looking for the original two lines in scrollback.
+                        if let Some(p) = extra()
+                            && pids("extra") == [p.fixture_pid()]
+                            && p.probe(c"", c"FRONT", false)
+                            && p.probe(c"", c"BACK", false)
+                            && !p.probe(c"独立分屏😀", c"", false)
+                        {
+                            eprintln!(
+                                "Service history scrollback={}",
+                                p.fixture_binding(c"scroll_to_top")
+                            );
+                        }
                         return false;
                     }
                     t.tree.get(1).unwrap().view.focus_handle(cx).focus(w, cx);

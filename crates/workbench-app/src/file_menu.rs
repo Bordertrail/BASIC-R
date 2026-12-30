@@ -238,14 +238,15 @@ impl Workbench {
                 let keep_source = !self.preview
                     && workbench_services::preview::Format::detect(&doc.path).is_some();
                 doc.path = next;
-                self.reset_document_preview();
+                self.reset_document_preview(cx);
                 self.schedule_highlight(cx);
                 if !keep_source {
                     self.render_preview(cx);
                 }
             } else {
-                self.reset_document_preview();
+                self.reset_document_preview(cx);
                 self.browser.document = None;
+                self.schedule_highlight(cx);
                 self.browser.external = None;
                 self.source.load("");
                 self.editor = Editor::default();

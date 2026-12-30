@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result};
 use gpui_util::collections::FxHashSet;
 use std::{
     any::{Any, TypeId},
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     ffi::c_void,
     ptr::NonNull,
     rc::{Rc, Weak},
@@ -76,9 +76,15 @@ impl NativeViewId {
 #[derive(Clone)]
 pub struct NativeView(Rc<NativeViewState>);
 
+struct Attachment {
+    #[cfg(target_os = "macos")]
+    native: NonNull<c_void>,
+    _guard: Box<dyn Any>,
+}
+
 pub(crate) struct NativeViewState {
-    #[cfg(target_os="macos")]
-    native:NonNull<c_void>,
+    attachment: OnceCell<Attachment>,
+    factory: Option<Box<dyn Fn() -> NonNull<c_void>>>,
     id: NativeViewId,
     window: AnyWindowHandle,
     focus_handle: FocusHandle,
@@ -87,7 +93,6 @@ pub(crate) struct NativeViewState {
     /// painted first in a frame that paints the view more than once.
     shown_hitbox: Cell<Option<HitboxId>>,
     reserved_actions: RefCell<FxHashSet<TypeId>>,
-    _attachment: Box<dyn Any>,
 }
 
 impl NativeView {
@@ -114,20 +119,49 @@ impl NativeView {
         // SAFETY: The caller upholds the platform's requirements for `view`.
         let attachment = unsafe { window.platform_window.attach_native_view(id, view) }
             .context("this platform cannot show native views")?;
+        let guard = Attachment {
+            #[cfg(target_os = "macos")]
+            native: view,
+            _guard: attachment,
+        };
+        Ok(Self::register(window, cx, Some(guard), None))
+    }
+
+    /// Reserve a focus handle and actions now, attaching the NSView only
+    /// when it first becomes visible. Unvisited tabs never need a layer.
+    ///
+    /// # Safety
+    /// The factory must retain an unattached live NSView as for [Self::new].
+    /// It runs on the UI thread and must not re-enter layout.
+    #[cfg(target_os = "macos")]
+    pub unsafe fn new_deferred(
+        factory: impl Fn() -> NonNull<c_void> + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        Self::register(window, cx, None, Some(Box::new(factory)))
+    }
+
+    fn register(
+        window: &mut Window,
+        cx: &mut App,
+        attachment: Option<Attachment>,
+        factory: Option<Box<dyn Fn() -> NonNull<c_void>>>,
+    ) -> Self {
+        let id = NativeViewId(window.next_native_view_id);
         window.next_native_view_id += 1;
         let state = Rc::new(NativeViewState {
-            #[cfg(target_os="macos")]
-            native:view,
+            attachment: attachment.map(OnceCell::from).unwrap_or_default(),
+            factory,
             id,
             window: window.handle,
             focus_handle: cx.focus_handle(),
             background: Cell::new(Hsla::transparent_black()),
             shown_hitbox: Cell::new(None),
             reserved_actions: RefCell::default(),
-            _attachment: attachment,
         });
         window.native_views.push(Rc::downgrade(&state));
-        Ok(Self(state))
+        Self(state)
     }
 }
 
@@ -244,6 +278,15 @@ impl Element for NativeViewElement {
         };
         let hitbox = window.insert_hitbox(bounds, behavior);
         if shows_view {
+            #[cfg(target_os = "macos")]
+            state.attachment.get_or_init(|| {
+                let native = state.factory.as_ref().expect("missing native view factory")();
+                // SAFETY: new_deferred retains this unattached NSView for the
+                // lifetime of the state. Only the owning window can get here.
+                let guard = unsafe { window.platform_window.attach_native_view(state.id, native) }
+                    .expect("could not attach deferred native view");
+                Attachment { native, _guard: guard }
+            });
             state.shown_hitbox.set(Some(hitbox.id));
         }
         Some(hitbox)
@@ -945,7 +988,7 @@ impl Window {
         let live=self.native_views.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
         let painted=self.rendered_frame.scene.native_views.iter().filter_map(|p|{
             let view=live.iter().find(|v|v.id==p.id)?;
-            Some((view.native,p))
+            Some((view.attachment.get()?.native,p))
         }).collect::<Vec<_>>();
         visit(&painted)
     }

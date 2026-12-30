@@ -59,9 +59,11 @@ pub(super) struct Browser {
     pub filter_open: bool,
     pub filter: String,
     pub(super) expanded: BTreeSet<PathBuf>,
-    listing: u64,
+    relist: bool,
+    filter_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     scroll_document: Option<PathBuf>,
     rendering: u64,
+    renders: viewer::Queue,
     pub(super) rendering_pending: bool,
     pub reading: u64,
     loading: bool,
@@ -147,6 +149,12 @@ fn mark(file: &Path) -> String {
         }
     }
     .to_owned()
+}
+
+impl Browser {
+    pub(super) fn tracks_names(&self) -> bool {
+        self.events.is_some() && !self.detached && !self.pending_refresh
+    }
 }
 
 impl Workbench {
@@ -264,7 +272,7 @@ impl Workbench {
 
     // BASIC keeps the preview field's visibility independently of its text.
     // Done retains the query without asking the next preview to show the bar.
-    pub(super) fn show_source(&mut self) {
+    pub(super) fn show_source(&mut self, cx: &mut Context<Self>) {
         if self
             .browser
             .document
@@ -274,19 +282,21 @@ impl Workbench {
             return;
         }
         if self.preview {
+            self.cancel_preview();
             self.browser.display = Default::default();
             self.browser.reopen_preview_find = self.shows_document_find();
             self.browser.preview_focus = Default::default();
             self.clear_document_find();
             self.preview = false;
+            self.retire_web(cx);
         }
     }
 
-    pub(super) fn reset_document_preview(&mut self) {
-        self.browser.rendering += 1;
-        self.browser.rendering_pending = false;
+    pub(super) fn reset_document_preview(&mut self, cx: &mut Context<Self>) {
+        self.cancel_preview();
         self.browser.display = Default::default();
         self.clear_document_find();
+        self.retire_web(cx);
         self.browser.preview_query.clear();
         self.browser.preview_focus = Default::default();
         self.browser.reopen_preview_find = false;
@@ -392,6 +402,7 @@ impl Workbench {
         }
         if let Some(watch) = &self.browser.watch {
             match watch.changed() {
+                Ok(true) if self.browser.events.is_some() => changes.rescan_tree(),
                 Ok(true) => changes.rescan(),
                 Ok(false) => {}
                 Err(error) => {
@@ -401,7 +412,7 @@ impl Workbench {
                 }
             }
         }
-        if !changes.is_empty() {
+        if !changes.is_empty() || !changes.names().is_empty() {
             self.browser
                 .scheduled
                 .get_or_insert_with(std::time::Instant::now);
@@ -412,10 +423,17 @@ impl Workbench {
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(250))
         {
             self.browser.scheduled = None;
-            self.quick.invalidate(false);
-            let batch = std::mem::take(changes);
-            self.invalidate_search_index(cx);
-            self.scan_tree(batch, true, cx);
+            let mut batch = std::mem::take(changes);
+            let mut names = batch.take_names();
+            if names.is_empty() && batch.directories().is_none() {
+                names.rescan();
+            }
+            self.invalidate_search_index(names, cx);
+            if !batch.is_empty() {
+                self.quick.invalidate(false);
+                self.refresh_example(&batch, cx);
+                self.scan_tree(batch, true, cx);
+            }
         }
     }
 
@@ -461,13 +479,25 @@ impl Workbench {
         automatic: bool,
         cx: &mut Context<Self>,
     ) {
+        // poll_files leaves events queued during a scan. Coalesce explicit
+        // refreshes and expansion changes without losing the latest choices.
+        if self.browser.loading {
+            self.browser.relist = true;
+            return;
+        }
         let previous = self.browser.rows.clone();
         let fallback = self.browser.events.is_none();
-        self.browser.listing += 1;
+        let rebind = !batch.is_empty() || fallback || self.browser.watch.is_none();
         self.browser.loading = true;
-        let id = self.browser.listing;
         let mut expanded = self.browser.expanded.clone();
         let opened = self.browser.document.as_ref().map(|d| d.path.clone());
+        let baseline = self
+            .browser
+            .document
+            .as_ref()
+            .filter(|doc| batch.affects(&doc.path))
+            .map(Document::baseline);
+        let filter = self.browser.filter.clone();
         let reading = self.browser.reading;
         let folder = self.git.folder.clone();
         let root = self.session.root.clone();
@@ -494,15 +524,20 @@ impl Workbench {
                         }
                         Ok(watch)
                     };
-                    let watch = monitor();
+                    let watch = rebind.then(monitor);
                     let selection =
                         files::surviving_directory(&root, &folder).map(|dir| (folder, dir));
-                    let incoming = opened
-                        .filter(|path| batch.affects(path))
-                        .map(|path| files::Document::open_for_view(&root, &path));
+                    let incoming = baseline.map(|before| {
+                        let result = before.recheck(&root);
+                        (before, result)
+                    });
                     (
-                        files::refresh_changed(&root, &mut expanded, &previous, &batch)
-                            .map(|rows| (rows, expanded)),
+                        files::refresh_changed(&root, &mut expanded, &previous, &batch).map(
+                            |rows| {
+                                let visible = files::selection::visible(&rows, &filter);
+                                (rows, expanded, filter, visible)
+                            },
+                        ),
                         watch,
                         incoming,
                         selection,
@@ -511,10 +546,11 @@ impl Workbench {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 let state = &mut s.browser;
-                if state.listing != id {
+                state.loading = false;
+                if std::mem::take(&mut state.relist) {
+                    s.refresh_tree(cx);
                     return;
                 }
-                state.loading = false;
                 if (automatic && state.paused.is_some())
                     || state.detached
                     || s.git.writing
@@ -526,58 +562,35 @@ impl Workbench {
                     return;
                 }
                 match watch {
-                    Ok(watch) => state.watch = Some(watch),
-                    Err(e) => {
+                    None => {}
+                    Some(Ok(watch)) => {
+                        // Drain the previous queue after arming its replacement
+                        // to cover writes racing a folder-only refresh.
+                        if state
+                            .watch
+                            .replace(watch)
+                            .is_some_and(|old| old.changed().unwrap_or(true))
+                        {
+                            state.pending_refresh = true;
+                        }
+                    }
+                    Some(Err(e)) => {
                         state.watch = None;
                         state.error = Some(format!("无法监听项目目录：{e}"));
                     }
                 }
                 match result {
-                    Ok((rows, expanded)) => {
+                    Ok((rows, expanded, filter, visible)) => {
                         state.expanded = expanded;
                         state.rows = rows.into();
-                        state.visible = files::selection::visible(&state.rows, &state.filter);
-                        if let Some(path) = state.scroll_document.take()
-                            && !s.files.locate
-                            && s.files.reveal.is_none()
-                            && state.document.as_ref().is_some_and(|doc| doc.path == path)
-                            && let Some(index) = state
-                                .visible
-                                .iter()
-                                .position(|&i| state.rows[i].path == path)
-                        {
-                            s.files
-                                .scroll
-                                .scroll_to_item(index, ScrollStrategy::Nearest);
-                        }
-                        if let Some((target, filter)) = s.files.reveal.take()
-                            && s.files.selection.anchor.as_ref() == Some(&target)
-                            && state.filter == filter
-                        {
-                            let visible = state
-                                .visible
-                                .iter()
-                                .position(|&i| state.rows[i].path == target);
-                            let index = if visible.is_none() && !filter.is_empty() {
-                                state.filter.clear();
-                                s.filter.set_query(tr("筛选文件"), Some(""));
-                                state.visible = (0..state.rows.len()).collect();
-                                state.rows.iter().position(|r| r.path == target)
-                            } else {
-                                visible
-                            };
-                            if let Some(index) = index {
-                                s.files
-                                    .scroll
-                                    .scroll_to_item(index, ScrollStrategy::Nearest);
-                            }
-                        }
-                        if std::mem::take(&mut s.files.locate)
-                            && let Some(index) = state.visible.iter().position(|i| {
-                                Some(&state.rows[*i].path) == s.files.selection.anchor.as_ref()
-                            })
-                        {
-                            s.files.scroll.scroll_to_item(index, ScrollStrategy::Center);
+                        s.cancel_tree_filter();
+                        if s.browser.filter == filter {
+                            s.browser.visible = visible;
+                            s.reveal_tree_rows();
+                        } else {
+                            // Never apply offsets from the previous tree to new rows.
+                            s.browser.visible.clear();
+                            s.filter_tree(cx);
                         }
                     }
                     Err(error) => {
@@ -590,12 +603,19 @@ impl Workbench {
                             .collect();
                     }
                 }
-                if let Some(incoming) = incoming
+                if let Some((before, incoming)) = incoming
                     && s.browser.reading == reading
+                    && s.browser
+                        .document
+                        .as_ref()
+                        .is_some_and(|doc| before.is_current(doc))
                     && !matches!(s.modal, Some(Modal::FileBusy | Modal::UpdateLinks))
                     && !s.editor.saving
                 {
-                    s.apply_disk_read(incoming, cx);
+                    match incoming.transpose() {
+                        None => s.browser.external = None,
+                        Some(changed) => s.apply_disk_read(changed, cx),
+                    }
                 }
                 if let Ok((before, after)) = selection
                     && s.git.folder == before
@@ -615,7 +635,103 @@ impl Workbench {
         cx.notify();
     }
 
+    fn reveal_tree_rows(&mut self) {
+        let state = &mut self.browser;
+        if let Some(path) = state.scroll_document.take()
+            && !self.files.locate
+            && self.files.reveal.is_none()
+            && state.document.as_ref().is_some_and(|doc| doc.path == path)
+            && let Some(index) = state
+                .visible
+                .iter()
+                .position(|&i| state.rows[i].path == path)
+        {
+            self.files
+                .scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        if let Some((target, filter)) = self.files.reveal.take()
+            && self.files.selection.anchor.as_ref() == Some(&target)
+            && state.filter == filter
+        {
+            let visible = state
+                .visible
+                .iter()
+                .position(|&i| state.rows[i].path == target);
+            let index = if visible.is_none() && !filter.is_empty() {
+                state.filter.clear();
+                self.filter.set_query(tr("筛选文件"), Some(""));
+                state.visible = (0..state.rows.len()).collect();
+                state.rows.iter().position(|r| r.path == target)
+            } else {
+                visible
+            };
+            if let Some(index) = index {
+                self.files
+                    .scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
+            }
+        }
+        if std::mem::take(&mut self.files.locate)
+            && let Some(index) = state
+                .visible
+                .iter()
+                .position(|i| Some(&state.rows[*i].path) == self.files.selection.anchor.as_ref())
+        {
+            self.files
+                .scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
+    }
+
+    fn cancel_tree_filter(&mut self) {
+        if let Some(cancel) = self.browser.filter_cancel.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn filter_tree(&mut self, cx: &mut Context<Self>) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        self.cancel_tree_filter();
+        let rows = self.browser.rows.clone();
+        let query = self.browser.filter.clone();
+        if rows.len() <= 1024 || query.trim().is_empty() {
+            self.browser.visible = files::selection::visible(&rows, &query);
+            self.reveal_tree_rows();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.browser.filter_cancel = Some(cancel.clone());
+        cx.spawn(async move |this, cx| {
+            let job = cancel.clone();
+            let snapshot = rows.clone();
+            let matched = cx
+                .background_executor()
+                .spawn(async move {
+                    files::selection::visible_until(&snapshot, &query, || {
+                        job.load(Ordering::Relaxed)
+                    })
+                })
+                .await;
+            if let Some(visible) = matched {
+                let _ = this.update(cx, |s, cx| {
+                    if !cancel.load(Ordering::Relaxed) && Arc::ptr_eq(&s.browser.rows, &rows) {
+                        s.browser.filter_cancel = None;
+                        s.browser.visible = visible;
+                        s.reveal_tree_rows();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn clear_filter(&mut self) {
+        self.cancel_tree_filter();
         self.filter.set_query(tr("筛选文件"), Some(""));
         self.browser.filter.clear();
         self.browser.visible = (0..self.browser.rows.len()).collect();
@@ -631,8 +747,7 @@ impl Workbench {
             }
             if text != self.browser.filter {
                 self.browser.filter = text;
-                self.browser.visible =
-                    files::selection::visible(&self.browser.rows, &self.browser.filter);
+                self.filter_tree(cx);
                 cx.notify();
             }
         }
@@ -643,7 +758,9 @@ impl Workbench {
                 self.browser.expanded.insert(row.path.clone());
                 self.git_folder(row.path.clone(), cx);
             }
-            self.refresh_tree(cx);
+            // Reuse listings of unaffected directories and the open document.
+            // New children are still enumerated on first expansion.
+            self.scan_tree(Default::default(), false, cx);
             return;
         }
         self.open_visit(Visit::Tab(row.path.clone()), w, cx);
@@ -711,7 +828,7 @@ impl Workbench {
                 return;
             };
             let (at, len) = hit.selection(&text);
-            self.jump_in_source(at, len);
+            self.jump_in_source(at, len, cx);
             self.source.view.focus_handle(cx).focus(w, cx);
         } else {
             self.browser.reading += 1;
@@ -727,7 +844,7 @@ impl Workbench {
                         .as_ref()
                         .is_some_and(|d| d.viewer.is_none())
                 }) {
-                    self.show_source();
+                    self.show_source(cx);
                     self.source.restore_position(at.start, at.end, at.scroll_y);
                     self.source.view.focus_handle(cx).focus(w, cx);
                 } else {
@@ -747,13 +864,13 @@ impl Workbench {
             position: self.editor_position(),
         })
     }
-    pub(super) fn jump_in_source(&mut self, at: usize, len: usize) {
+    pub(super) fn jump_in_source(&mut self, at: usize, len: usize, cx: &mut Context<Self>) {
         if let Some(origin) = self.source_location() {
             self.browser
                 .navigation
                 .jump(origin, at, at.saturating_add(len));
         }
-        self.show_source();
+        self.show_source(cx);
         self.browser.reading += 1;
         self.browser.failure = None;
         self.source.reveal(at, len);
@@ -794,9 +911,9 @@ impl Workbench {
                         let origin = s.source_location();
                         if origin.as_ref().is_none_or(|previous| previous.path != doc.path)
                             || s.browser.document.as_ref().is_some_and(|d| d.viewer.is_some()) {
-                            s.reset_document_preview();
+                            s.reset_document_preview(cx);
                         } else if s.preview {
-                            s.show_source();
+                            s.show_source(cx);
                         } else {
                             s.clear_document_find();
                         }
@@ -838,6 +955,9 @@ impl Workbench {
                                 hit.selection(&s.browser.document.as_ref().unwrap().text);
                             s.source.reveal(start, len);
                         } else if readonly || position.is_none() {
+                            if Format::detect(visit.path()).is_some() {
+                                s.ensure_web(w, cx);
+                            }
                             s.render_preview(cx);
                         }
                         s.browser.external = None;
@@ -1964,7 +2084,7 @@ impl Workbench {
                 self.source
                     .load(&self.browser.document.as_ref().unwrap().text);
                 self.source.reveal(4, 2);
-                self.jump_in_source(0, 1);
+                self.jump_in_source(0, 1, cx);
                 self.navigate(Direction::Back, w, cx);
                 if self.source.selection_utf16() != Some((4, 6)) {
                     return cx.quit();
@@ -2379,11 +2499,12 @@ impl Workbench {
         self.browser.reading += 1;
         let next = self.browser.navigation.close(path, scope, &active);
         if next.as_ref() != Some(&active) {
-            self.reset_document_preview();
+            self.reset_document_preview(cx);
             self.browser.document = None;
             self.browser.external = None;
             self.refresh_tree(cx);
             self.source.load("");
+            self.schedule_highlight(cx);
             self.browser.error = None;
             if let Some(next) = next {
                 self.open_visit(Visit::Tab(next), w, cx);

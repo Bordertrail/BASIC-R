@@ -1556,6 +1556,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn render_to_image(&self, _scene: &Scene) -> Result<RgbaImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
+
+    /// Returns the scaled image and its original pixel extent.
+    #[cfg(target_os = "macos")]
+    fn render_thumbnail(&self, scene: &Scene, _max_width: u32) -> Result<(RgbaImage, [u32; 2])> {
+        let image = self.render_to_image(scene)?;
+        let size = [image.width(), image.height()];
+        Ok((image, size))
+    }
 }
 
 /// A renderer for headless windows that can produce real rendered output.

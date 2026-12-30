@@ -107,7 +107,9 @@ pub(super) struct Git {
     pub notice: Option<String>,
     failure: Option<String>,
     selected: Option<(String, bool)>,
-    checked: std::collections::HashSet<(String, bool)>,
+    checked: Arc<changes::Checks>,
+    checked_revision: u64,
+    list: changes::List,
     pub(super) generation: u64,
 }
 impl Drop for Git {
@@ -136,9 +138,15 @@ impl Git {
     }
     pub(super) fn hide(&mut self) {
         self.visible = false;
-        if matches!(self.page, Page::History | Page::Stash | Page::Worktrees)
-            || self.selection_read.is_some()
-        {
+        // The inspector can be reconstructed from a new status. Do not
+        // invalidate a mutation or the snapshot owned by a review sheet.
+        if !self.writing && !self.board.reviewing && !self.reviews.open() {
+            self.preview = None;
+            self.hunk = None;
+            self.repo = None;
+            self.list = Default::default();
+            self.view.load("");
+            self.theirs.load("");
             self.cancel_selection();
             self.trees.cancel();
             self.timeline.clear_rows();
@@ -169,7 +177,7 @@ impl Git {
             pane.view.reserve_action::<Escape>();
         }
         message.message_field(1, 4);
-        message.set_query(tr("提交说明"), Some(""));
+        message.initial_query(tr("提交说明"));
         Self {
             pages: Default::default(),
             error_label: Default::default(),
@@ -206,6 +214,8 @@ impl Git {
             failure: None,
             selected: None,
             checked: Default::default(),
+            checked_revision: 0,
+            list: Default::default(),
             generation: 0,
         }
     }
@@ -336,7 +346,9 @@ impl Workbench {
             .map_or("", String::as_str);
         g.has_message = !workbench_services::collation::trim(message).is_empty();
         g.message.set_query(tr("提交说明"), Some(message));
-        g.checked.clear();
+        g.checked = Default::default();
+        g.checked_revision += 1;
+        g.list = Default::default();
         g.selected = None;
         g.board.reset(g.page);
         g.notice = None;
@@ -432,12 +444,57 @@ impl Workbench {
         self.git.displayed = Arc::downgrade(&reads);
         let generation = self.git.begin();
         self.git.repo = None;
+        self.git.list = Default::default();
+        let root = self.git.loaded_root.clone();
+        let checks = self.git.checked.clone();
+        let selected = self.git.selected.clone();
+        let listing = self.git.page == Page::Changes;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let worker = reads.clone();
-            let result = cx
+            let (result, checks, list, chosen) = cx
                 .background_executor()
-                .spawn(async move { worker.status() })
+                .spawn(async move {
+                    let result = worker.status();
+                    let mut checks = checks;
+                    let mut list = changes::List::default();
+                    let mut chosen = None;
+                    if let Ok(Some(repo)) = &result {
+                        let same = root.as_ref() == Some(&repo.root);
+                        let files = &repo.status.changes;
+                        checks = if same {
+                            changes::retained(checks, files)
+                        } else {
+                            Default::default()
+                        };
+                        if listing && !worker.discarded() {
+                            list = changes::List::build(files, &checks);
+                            chosen = files
+                                .iter()
+                                .enumerate()
+                                .flat_map(|(i, c)| {
+                                    [(i, true, c.staged()), (i, false, c.unstaged())]
+                                })
+                                .filter(|t| t.2)
+                                .min_by_key(|(i, staged, _)| {
+                                    if same
+                                        && let Some((path, side)) = &selected
+                                        && path == &files[*i].path
+                                    {
+                                        return u8::from(staged != side);
+                                    }
+                                    if *staged {
+                                        4
+                                    } else if files[*i].conflict {
+                                        2
+                                    } else {
+                                        3
+                                    }
+                                });
+                        }
+                    }
+                    (result, checks, list, chosen)
+                })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 if generation != s.git.generation {
@@ -457,7 +514,8 @@ impl Workbench {
                     Err(e) => s.git.error = Some(language::git_error(e)),
                     Ok(None) => s.git.selected = None,
                     Ok(Some(repo)) => {
-                        s.git.retain_checks(&repo.status.changes);
+                        s.git.checked = checks;
+                        s.git.checked_revision += 1;
                         if s.git.page == Page::Sync {
                             s.git.repo = Some(repo);
                             s.load_sync(reads, cx);
@@ -478,27 +536,7 @@ impl Workbench {
                             s.load_history(cx);
                             return;
                         }
-                        let chosen = repo
-                            .status
-                            .changes
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(i, c)| [(i, true, c.staged()), (i, false, c.unstaged())])
-                            .filter(|t| t.2)
-                            .min_by_key(|(i, staged, _)| {
-                                if let Some((path, side)) = &s.git.selected
-                                    && path == &repo.status.changes[*i].path
-                                {
-                                    return u8::from(staged != side);
-                                }
-                                if *staged {
-                                    4
-                                } else if repo.status.changes[*i].conflict {
-                                    2
-                                } else {
-                                    3
-                                }
-                            });
+                        s.git.list = list;
                         s.git.repo = Some(repo);
                         if let Some((i, staged, _)) = chosen {
                             s.git.reveal_change(i, staged);
@@ -524,6 +562,7 @@ impl Workbench {
             return;
         };
         self.git.selected = Some((change.path.clone(), staged));
+        self.git.list.select(index, staged);
         let generation = self.git.begin();
         let token = self.git.start_selection();
         cx.notify();
@@ -558,7 +597,7 @@ impl Workbench {
         }
         if !partial
             && !preview.staged
-            && self.save_before_git(AfterSave::Stage(vec![preview.change.clone()]), w, cx)
+            && self.save_before_git(AfterSave::Stage(Arc::from([preview.change.clone()])), w, cx)
         {
             return;
         }
@@ -920,7 +959,7 @@ impl Workbench {
         if g.page != Page::Changes {
             return self.history_page(page, w, cx);
         }
-        let list = self.git_list_viewport(self.change_list(&repo.status.changes, cx), w);
+        let list = self.git_list_viewport(self.change_list(cx), w);
         let action = |id: &'static str, label, enabled: bool, op| {
             div()
                 .id(id)

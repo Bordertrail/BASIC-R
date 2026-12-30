@@ -477,6 +477,7 @@ struct TravelProbe {
     pid: u64,
     joined: [u32; 2],
     detached: [u32; 2],
+    scrolled_step: u32,
 }
 #[cfg(debug_assertions)]
 impl Global for TravelProbe {}
@@ -566,14 +567,33 @@ impl Workbench {
                         s.search.search_counts()
                     );
                 }
+                // The restored donor can be taller than the detached window.
+                // Shrinking the PTY moves its first lines into scrollback.
+                // Bring those lines into the viewport for the same positive
+                // and negative text checks, without changing the selection.
+                let travel = cx.global::<TravelProbe>();
+                if matches!(n, 9 | 12)
+                    && rows < travel.joined[1]
+                    && travel.scrolled_step != n
+                    && !d.probe(c"移出查询", c"", false)
+                {
+                    if d.fixture_binding(c"scroll_to_top") {
+                        cx.global_mut::<TravelProbe>().scrolled_step = n;
+                        eprintln!("Transfer find scrollback{n}=true");
+                    }
+                    return false;
+                }
                 // Both BASIC builds invalidate the selection on terminal
                 // reflow. A rejected drop at the same size must retain it.
                 let valid = |selected| {
-                    s.search_origin == Some(d.view.focus_handle(cx))
-                        && s.search.fixture_needle(c"移出查询")
-                        && s.search.search_counts() == [selected, 2]
-                        && d.fixture_pid() == pid
-                        && d.probe(c"移出查询", c"原窗查询", false)
+                    let origin = s.search_origin == Some(d.view.focus_handle(cx));
+                    let query = s.search.fixture_needle(c"移出查询");
+                    let session = d.fixture_pid() == pid;
+                    let content = d.probe(c"移出查询", c"原窗查询", false);
+                    if !(origin && query && session && content) {
+                        eprintln!("Transfer find pending origin={origin} query={query} session={session} content={content}");
+                    }
+                    origin && query && session && content && s.search.search_counts() == [selected, 2]
                 };
                 match n {
                     2 if d.ready() => return d.probe(c"原窗查询", c"", true),

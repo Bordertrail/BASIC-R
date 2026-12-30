@@ -128,7 +128,7 @@ impl Document {
             directory.sync_all()?;
             let published = temp.file.metadata()?;
             let saved = Document::read(parent, Path::new(destination.file_name().unwrap()))?;
-            if saved.identity != (meta.dev(), meta.ino()) || saved.bytes != bytes {
+            if saved.identity != (meta.dev(), meta.ino()) || saved.bytes.as_slice() != bytes {
                 return Err(changed());
             }
             staging::verify_name(&directory, &target, &published)
@@ -223,7 +223,7 @@ impl Document {
             if displaced.identity != self.identity
                 || displaced.bytes != self.bytes
                 || next.identity != (new.dev(), new.ino())
-                || next.bytes != data
+                || next.bytes.as_slice() != data
             {
                 return Err(Error::other("交换期间检测到文件内容或身份变化"));
             }
@@ -319,7 +319,7 @@ mod tests {
             Ok(())
         });
         assert!(result.is_err());
-        assert_eq!(fs::read(root.join(&doc.path))?, doc.bytes);
+        assert_eq!(fs::read(root.join(&doc.path))?, doc.bytes.as_slice());
         Ok(())
     }
 
@@ -381,7 +381,10 @@ mod tests {
             let before = "\u{feff}echo 你好\r\n".as_bytes();
             let after = "\u{feff}新版 😀 e\u{301}\r\n".as_bytes();
             let swapped = matches!(point, SaveStep::SyncDirectory | SaveStep::Cleanup);
-            assert_eq!(persisted.bytes, if swapped { after } else { before });
+            assert_eq!(
+                persisted.bytes.as_slice(),
+                if swapped { after } else { before }
+            );
             assert_eq!(root.join(name).metadata()?.mode() & 0o777, 0o750);
             let retained = fs::read(&stage)?;
             assert_eq!(
@@ -422,7 +425,7 @@ mod tests {
             });
             assert!(result.is_err());
             assert_eq!(fs::read(only_staging_file(&root)?)?, b"third party");
-            assert_eq!(fs::read(root.join(&doc.path))?, doc.bytes);
+            assert_eq!(fs::read(root.join(&doc.path))?, doc.bytes.as_slice());
         }
         Ok(())
     }
@@ -452,7 +455,7 @@ mod tests {
                 .unwrap();
             assert_eq!(kept.target, target);
             if update_main {
-                assert_eq!(fs::read(&kept.backup)?, doc.bytes);
+                assert_eq!(fs::read(&kept.backup)?, doc.bytes.as_slice());
                 assert_eq!(
                     fs::read(&kept.target)?,
                     b"external change after verification"
@@ -489,7 +492,7 @@ mod tests {
             assert_eq!(fs::read(only_staging_file(&root)?)?, b"replacement");
             assert_eq!(fs::read(root.join(&doc.path))?, b"original path reused");
             if point == SaveStep::Prepared {
-                assert_eq!(fs::read(moved.join(&doc.path))?, doc.bytes);
+                assert_eq!(fs::read(moved.join(&doc.path))?, doc.bytes.as_slice());
                 assert_eq!(fs::read_dir(&moved)?.count(), 1);
             } else {
                 let saved = result
@@ -499,7 +502,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(saved.target, moved.join(&doc.path));
                 assert_eq!(fs::read(&saved.target)?, doc.encode("draft")?);
-                assert_eq!(fs::read(&saved.backup)?, doc.bytes);
+                assert_eq!(fs::read(&saved.backup)?, doc.bytes.as_slice());
             }
         }
         Ok(())
@@ -509,7 +512,7 @@ mod tests {
     fn saves_bom_crlf_permissions_and_refreshes_baseline() -> io::Result<()> {
         let (_temp, root, doc) = fixture()?;
         let next = doc.save(&root, "echo 中文😀\n")?;
-        assert_eq!(next.bytes, "\u{feff}echo 中文😀\r\n".as_bytes());
+        assert_eq!(next.bytes.as_slice(), "\u{feff}echo 中文😀\r\n".as_bytes());
         assert_eq!(root.join(&doc.path).metadata()?.mode() & 0o777, 0o750);
         assert_eq!(next.save(&root, "next\n")?.text, "next\n");
         assert_eq!(fs::read_dir(root)?.count(), 1);
@@ -522,10 +525,10 @@ mod tests {
         fs::write(&file, "external")?;
         assert!(doc.save(&root, "draft").is_err());
         assert_eq!(fs::read(&file)?, b"external");
-        fs::write(root.join("other"), &doc.bytes)?;
+        fs::write(root.join("other"), doc.bytes.as_slice())?;
         fs::rename(root.join("other"), &file)?;
         assert!(doc.save(&root, "draft").is_err());
-        assert_eq!(fs::read(&file)?, doc.bytes);
+        assert_eq!(fs::read(&file)?, doc.bytes.as_slice());
         Ok(())
     }
     #[test]
@@ -594,7 +597,7 @@ mod tests {
             .downcast_ref::<SaveRecovery>()
             .unwrap();
         assert_eq!(recovery.cause.raw_os_error(), Some(libc::EIO));
-        assert_eq!(fs::read(&recovery.backup)?, doc.bytes);
+        assert_eq!(fs::read(&recovery.backup)?, doc.bytes.as_slice());
         assert_eq!(fs::read(&recovery.target)?, doc.encode("草稿")?);
         assert!(doc.save(&root, "重试").is_err());
         assert_eq!(fs::read_dir(&root)?.count(), 2);
@@ -642,7 +645,7 @@ mod tests {
         assert!(doc.save(&root, &"\n".repeat(MAX_TEXT)).is_err());
         fs::hard_link(root.join(&doc.path), root.join("alias"))?;
         assert!(doc.save(&root, "draft").is_err());
-        assert_eq!(fs::read(root.join(&doc.path))?, doc.bytes);
+        assert_eq!(fs::read(root.join(&doc.path))?, doc.bytes.as_slice());
         Ok(())
     }
 }

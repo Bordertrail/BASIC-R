@@ -1292,7 +1292,7 @@ if args.path_tree or args.all:
     if args.path_tree:
         raise SystemExit(0)
 if args.viewer or args.all:
-    check("--edit-check",2,["Picture zoom wide=true narrow=true reset=true wheel=true","Viewer CSV source=true saved=true pages=true Excel xls=true sheets=true images=true unchanged=true malformed=true"],viewer=True)
+    check("--edit-check",2,["Picture zoom wide=true narrow=true reset=true wheel=true","Viewer rapid_latest=true","Viewer reuse=true retired=true reopen=true","Viewer CSV source=true saved=true pages=true Excel xls=true sheets=true images=true unchanged=true malformed=true"],viewer=True)
     if args.viewer:
         raise SystemExit(0)
 if args.tree or args.all:
@@ -1686,7 +1686,7 @@ if args.all or args.codex or args.nodechild or args.cli_recovery or args.manual_
                       "Manual CLI returned=true stale_refused=true shell_clean=true"],
                       endpoint=f"http://127.0.0.1:{server.server_port}", manual_cli=True)
             if args.all or args.cli_recovery or args.codex:
-                check("--files-check",2,["Pointer control=恢复项目 Codex 会话 ","Pointer control=新建 Codex 会话 ","CLI launch error_in_detail=true cleared=true","CLI launch missing=true no_shell=true preserved=true",
+                check("--files-check",2,["Codex note inactive=true add=true cancel=true edit=true clear=true","Pointer control=恢复项目 Codex 会话 ","Pointer control=新建 Codex 会话 ","CLI launch error_in_detail=true cleared=true","CLI launch missing=true no_shell=true preserved=true",
                       "CLI launch reordered=true stale_refused=true new=true focused=true"],
                       endpoint=f"http://127.0.0.1:{server.server_port}",cli_recovery=True)
             if not (args.nodechild or args.cli_recovery or args.manual_cli or args.cli_history):

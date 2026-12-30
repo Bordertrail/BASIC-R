@@ -5,6 +5,7 @@ use std::{
     io::{self, Error, ErrorKind, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 pub mod operations;
@@ -21,17 +22,102 @@ pub struct Row {
     pub expanded: bool,
 }
 
+/// Immutable disk snapshot shared by the editor, watcher and preview bridge.
+/// A large allocation in macOS malloc's free list can stay resident even
+/// after the last window releases it. Anonymous pages go back on last drop.
+/// Never map the actual file: an external truncate must not affect a snapshot.
+#[derive(Debug)]
+pub struct FileBytes(Storage);
+
+#[derive(Debug)]
+enum Storage {
+    Heap(Vec<u8>),
+    Pages(memmap2::Mmap),
+}
+
+impl From<Vec<u8>> for FileBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Storage::Heap(bytes))
+    }
+}
+
+impl FileBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            Storage::Heap(bytes) => bytes,
+            Storage::Pages(bytes) => bytes,
+        }
+    }
+}
+
+impl std::ops::Deref for FileBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for FileBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     pub path: PathBuf,
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<FileBytes>,
     identity: (u64, u64),
     pub text: String,
+    // Used for a constant-time dirty check before comparing actual bytes.
+    pub utf16_len: usize,
     pub bom: bool,
     pub crlf: bool,
     // Only the file viewer may open binary data. Editor, search, Git and
     // refactoring callers keep using the strict text-only read path.
-    pub viewer: Option<std::sync::Arc<crate::preview::Viewer>>,
+    pub viewer: Option<Arc<crate::preview::Viewer>>,
+}
+
+/// Identity and immutable on-disk contents, without a second String, preview
+/// or syntax tree. A watcher is a hint, never authorization to overwrite.
+pub struct Baseline {
+    path: PathBuf,
+    identity: (u64, u64),
+    bytes: Arc<FileBytes>,
+}
+
+impl Baseline {
+    pub fn is_current(&self, doc: &Document) -> bool {
+        self.path == doc.path
+            && self.identity == doc.identity
+            && Arc::ptr_eq(&self.bytes, &doc.bytes)
+    }
+
+    /// Recheck after the new watch is armed. The common unchanged case
+    /// needs only one bounded scratch buffer, even for a 32 MiB preview.
+    pub fn recheck(&self, root: &Path) -> io::Result<Option<Document>> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
+            .open(checked(root, &self.path)?)?;
+        let meta = file.metadata()?;
+        if meta.is_file()
+            && (meta.dev(), meta.ino()) == self.identity
+            && meta.len() == self.bytes.len() as u64
+        {
+            let mut buf = [0u8; 64 * 1024];
+            for chunk in self.bytes.chunks(buf.len()) {
+                let next = &mut buf[..chunk.len()];
+                if file.read_exact(next).is_err() || next != chunk {
+                    return Document::open_for_view(root, &self.path).map(Some);
+                }
+            }
+            if file.read(&mut buf[..1])? == 0 {
+                return Ok(None);
+            }
+        }
+        Document::open_for_view(root, &self.path).map(Some)
+    }
 }
 
 fn project_path(root: &Path, relative: &Path) -> io::Result<PathBuf> {
@@ -73,10 +159,15 @@ pub fn surviving_directory(root: &Path, relative: &Path) -> io::Result<PathBuf> 
     Err(Error::new(ErrorKind::NotFound, "项目目录已不存在"))
 }
 
-fn read_regular(path: PathBuf, bytes: &mut Vec<u8>) -> io::Result<fs::Metadata> {
-    read_bounded(path, bytes, MAX_TEXT)
+fn too_large(limit: usize) -> Error {
+    Error::other(if limit == MAX_TEXT {
+        "编辑器仅支持不超过 2 MiB 的文件"
+    } else {
+        "预览仅支持不超过 32 MiB 的文件"
+    })
 }
-fn read_bounded(path: PathBuf, bytes: &mut Vec<u8>, limit: usize) -> io::Result<fs::Metadata> {
+
+fn open_bounded(path: PathBuf, limit: usize) -> io::Result<(fs::File, fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
@@ -85,24 +176,51 @@ fn read_bounded(path: PathBuf, bytes: &mut Vec<u8>, limit: usize) -> io::Result<
     if !metadata.is_file() {
         return Err(Error::other("仅支持普通文件"));
     }
-    let too_large = || {
-        Error::other(if limit == MAX_TEXT {
-            "编辑器仅支持不超过 2 MiB 的文件"
-        } else {
-            "预览仅支持不超过 32 MiB 的文件"
-        })
-    };
     if metadata.len() > limit as u64 {
-        return Err(too_large());
+        return Err(too_large(limit));
     }
+    Ok((file, metadata))
+}
+
+fn read_into(
+    file: fs::File,
+    metadata: &fs::Metadata,
+    bytes: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<()> {
     bytes.clear();
     bytes.reserve(metadata.len() as usize + 1);
     file.take(limit as u64 + 1).read_to_end(bytes)?;
     if bytes.len() > limit {
-        return Err(too_large());
+        return Err(too_large(limit));
     }
+    Ok(())
+}
+
+fn read_regular(path: PathBuf, bytes: &mut Vec<u8>) -> io::Result<fs::Metadata> {
+    let (file, metadata) = open_bounded(path, MAX_TEXT)?;
+    read_into(file, &metadata, bytes, MAX_TEXT)?;
     Ok(metadata)
 }
+
+fn read_snapshot(
+    mut file: fs::File,
+    metadata: &fs::Metadata,
+    limit: usize,
+) -> io::Result<FileBytes> {
+    if metadata.len() > MAX_TEXT as u64 {
+        let mut pages = memmap2::MmapMut::map_anon(metadata.len() as usize)?;
+        file.read_exact(&mut pages)?;
+        if file.read(&mut [0])? != 0 {
+            return Err(Error::other("文件在读取期间发生变化，请重新加载"));
+        }
+        return Ok(FileBytes(Storage::Pages(pages.make_read_only()?)));
+    }
+    let mut bytes = Vec::new();
+    read_into(file, metadata, &mut bytes, limit)?;
+    Ok(bytes.into())
+}
+
 fn decode_text(bytes: &[u8]) -> io::Result<&str> {
     let utf8 = || Error::new(ErrorKind::InvalidData, "编辑器仅支持 UTF-8 文本文件");
     if bytes.contains(&0) {
@@ -129,13 +247,20 @@ pub(crate) fn search_text<'a>(
     decode_text(bytes)
 }
 impl Document {
+    pub fn baseline(&self) -> Baseline {
+        Baseline {
+            path: self.path.clone(),
+            identity: self.identity,
+            bytes: self.bytes.clone(),
+        }
+    }
     pub fn identity(&self) -> (u64, u64) {
         self.identity
     }
     pub fn read(root: &Path, relative: &Path) -> io::Result<Self> {
         let mut bytes = Vec::new();
         let metadata = read_regular(checked(root, relative)?, &mut bytes)?;
-        Self::from_text(relative, metadata, bytes)
+        Self::from_text(relative, metadata, bytes.into())
     }
 
     pub fn open_for_view(root: &Path, relative: &Path) -> io::Result<Self> {
@@ -144,24 +269,27 @@ impl Document {
         else {
             return Self::read(root, relative);
         };
-        let mut bytes = Vec::new();
-        let metadata = read_bounded(checked(root, relative)?, &mut bytes, 32 * 1024 * 1024)?;
+        const MAX_PREVIEW: usize = 32 * 1024 * 1024;
+        let (file, metadata) = open_bounded(checked(root, relative)?, MAX_PREVIEW)?;
+        let bytes = read_snapshot(file, &metadata, MAX_PREVIEW)?;
         if kind == Format::Csv && bytes.len() <= MAX_TEXT && decode_text(&bytes).is_ok() {
             return Self::from_text(relative, metadata, bytes);
         }
-        let viewer = Viewer::from_bytes(kind, &bytes)?;
+        let bytes = Arc::new(bytes);
+        let viewer = Viewer::from_shared(kind, bytes.clone())?;
         Ok(Self {
             path: relative.to_owned(),
             identity: (metadata.dev(), metadata.ino()),
             bytes,
             text: String::new(),
+            utf16_len: 0,
             bom: false,
             crlf: false,
-            viewer: Some(std::sync::Arc::new(viewer)),
+            viewer: Some(Arc::new(viewer)),
         })
     }
 
-    fn from_text(relative: &Path, metadata: fs::Metadata, bytes: Vec<u8>) -> io::Result<Self> {
+    fn from_text(relative: &Path, metadata: fs::Metadata, bytes: FileBytes) -> io::Result<Self> {
         let raw = decode_text(&bytes)?;
         let bom = raw.starts_with('\u{feff}');
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -175,8 +303,13 @@ impl Document {
             raw.to_owned()
         };
         Ok(Self {
-            bytes,
+            bytes: Arc::new(bytes),
             identity: (metadata.dev(), metadata.ino()),
+            utf16_len: if text.is_ascii() {
+                text.len()
+            } else {
+                text.encode_utf16().count()
+            },
             text,
             bom,
             crlf,
@@ -266,8 +399,26 @@ fn rebuild(
 }
 
 pub(crate) fn entries(root: &Path, relative: &Path, depth: usize) -> io::Result<Vec<Row>> {
+    let mut items = unsorted_entries(root, relative, depth, || false)?;
+    // Stack pops the alphabetically first directory first.
+    objc2::rc::autoreleasepool(|_| {
+        items.sort_by_cached_key(|item| {
+            std::cmp::Reverse((!item.folder, crate::collation::Name::leaf(&item.path)))
+        })
+    });
+    Ok(items)
+}
+pub(crate) fn unsorted_entries(
+    root: &Path,
+    relative: &Path,
+    depth: usize,
+    cancel: impl Fn() -> bool,
+) -> io::Result<Vec<Row>> {
     let mut items = Vec::new();
     for entry in fs::read_dir(checked(root, relative)?)? {
+        if cancel() {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let entry = entry?;
         let kind = entry.file_type()?;
         let folder = kind.is_dir();
@@ -285,12 +436,6 @@ pub(crate) fn entries(root: &Path, relative: &Path, depth: usize) -> io::Result<
             expanded: false,
         });
     }
-    // Stack pops the alphabetically first directory first.
-    objc2::rc::autoreleasepool(|_| {
-        items.sort_by_cached_key(|item| {
-            std::cmp::Reverse((!item.folder, crate::collation::Name::leaf(&item.path)))
-        })
-    });
     Ok(items)
 }
 
@@ -374,6 +519,91 @@ pub fn review(root: &Path, baseline: &Document, text: &str) -> io::Result<Review
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn preview_pages_are_private_even_after_truncate_replace_and_unlink() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let path = Path::new("快照.csv");
+        let file = root.join(path);
+        let bytes = vec![b'x'; MAX_TEXT + 123];
+        fs::write(&file, &bytes)?;
+        let doc = Document::open_for_view(&root, path)?;
+        assert!(matches!(doc.bytes.0, Storage::Pages(_)));
+        let snapshot = doc.bytes.clone();
+        let weak = Arc::downgrade(&snapshot);
+        let baseline = doc.baseline();
+        drop(doc);
+        fs::write(
+            &file, b"a,b
+",
+        )?;
+        assert_eq!(snapshot.as_slice(), bytes);
+        let text = baseline.recheck(&root)?.unwrap();
+        assert_eq!(
+            text.text,
+            "a,b
+"
+        );
+        assert!(text.viewer.is_none() && matches!(text.bytes.0, Storage::Heap(_)));
+        fs::write(
+            root.join("next"),
+            b"c,d
+",
+        )?;
+        fs::rename(root.join("next"), &file)?;
+        fs::remove_file(&file)?;
+        assert_eq!(snapshot.as_slice(), bytes);
+        drop(snapshot);
+        drop(baseline);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn preview_rejects_a_length_change_between_open_and_read() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().canonicalize()?.join("data");
+        for updated in [0, MAX_TEXT + 2] {
+            fs::File::create(&file)?.set_len((MAX_TEXT + 1) as u64)?;
+            let (input, meta) = open_bounded(file.clone(), MAX_TEXT + 2)?;
+            OpenOptions::new()
+                .write(true)
+                .open(&file)?
+                .set_len(updated as u64)?;
+            assert!(read_snapshot(input, &meta, MAX_TEXT + 2).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recheck_streams_unchanged_baselines_and_detects_replacement() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let path = Path::new("同名.csv");
+        let file = root.join(path);
+        let mut bytes = vec![b'x'; MAX_TEXT + 1];
+        fs::write(&file, &bytes)?;
+        let doc = Document::open_for_view(&root, path)?;
+        let baseline = doc.baseline();
+        assert!(doc.viewer.is_some() && baseline.is_current(&doc));
+        assert!(baseline.recheck(&root)?.is_none());
+        *bytes.last_mut().unwrap() = b'y';
+        fs::write(&file, &bytes)?;
+        let changed = baseline.recheck(&root)?.unwrap();
+        assert!(!baseline.is_current(&changed));
+        assert_eq!(changed.bytes.as_slice(), bytes);
+        fs::write(root.join("swap"), &bytes)?;
+        fs::rename(root.join("swap"), &file)?;
+        let replaced = changed.baseline().recheck(&root)?.unwrap();
+        assert_ne!(replaced.identity(), changed.identity());
+        fs::remove_file(&file)?;
+        assert!(baseline.recheck(&root).is_err());
+        fs::write(root.join("other"), &bytes)?;
+        symlink("other", &file)?;
+        assert!(baseline.recheck(&root).is_err());
+        Ok(())
+    }
 
     #[test]
     fn targeted_refresh_reuses_unaffected_listing_until_rescan() -> io::Result<()> {
@@ -509,7 +739,7 @@ mod tests {
         let contents = "\u{feff}😀\r\ne\u{301}\r\n";
         fs::write(root.join(file), contents)?;
         let doc = Document::read(&root, file)?;
-        assert_eq!(doc.bytes, contents.as_bytes());
+        assert_eq!(doc.bytes.as_slice(), contents.as_bytes());
         assert!(doc.bom && doc.crlf);
         assert_eq!(doc.text, "😀\ne\u{301}\n");
         fs::write(root.join(file), "a\r\nb\n")?;

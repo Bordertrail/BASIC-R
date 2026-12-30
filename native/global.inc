@@ -5,6 +5,49 @@
 // Keep the order of chained bindings. Never retain Zig event pointers.
 static unsigned char wbActions[64];
 static unsigned wbHead, wbCount;
+static void (*wbActionWakeup)(void);
+void wb_set_action_wakeup(void (*wake)(void)) {
+    @synchronized(WBTerminal.class){ wbActionWakeup=wake; }
+}
+static void wbWakeActions(void) {
+    void (*wake)(void);
+    @synchronized(WBTerminal.class){ wake=wbActionWakeup; }
+    if(wake)wake();
+}
+
+// Only wake the owning window. The callback schedules a later GPUI update,
+// never borrows a view or enters the application while AppKit is editing.
+static char wbActivityKey;
+@interface WBActivity : NSObject
+@property(nonatomic,weak) NSView *view;
+@property(nonatomic) void *context;
+@property(nonatomic) void (*signal)(void *,uint8_t);
+@end
+@implementation WBActivity
+- (void)dealloc { if(_signal)_signal(_context,2); }
+- (void)changed:(NSNotification *)note {
+    NSWindow *window=self.view.window;
+    if(window && [note.object isKindOfClass:NSView.class] && ((NSView *)note.object).window==window)
+        _signal(_context,0);
+}
+@end
+static void wbWakeWindow(NSWindow *window) {
+    WBActivity *activity=objc_getAssociatedObject(window,&wbActivityKey);
+    if(activity)activity.signal(activity.context,1);
+}
+void wb_watch_activity(void *ptr,void *context,void (*signal)(void *,uint8_t)) {
+    NSView *view=(__bridge NSView *)ptr;
+    WBActivity *activity=[WBActivity new];
+    activity.view=view;
+    activity.context=context;
+    activity.signal=signal;
+    if(!view.window)return;
+    objc_setAssociatedObject(view.window,&wbActivityKey,activity,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for(NSNotificationName name in @[NSTextDidChangeNotification,NSTextViewDidChangeSelectionNotification,
+                                   NSControlTextDidChangeNotification]) {
+        [NSNotificationCenter.defaultCenter addObserver:activity selector:@selector(changed:) name:name object:nil];
+    }
+}
 static bool wbQueueAction(ghostty_action_tag_e tag) {
     unsigned char code;
     switch(tag){
@@ -23,6 +66,7 @@ static bool wbQueueAction(ghostty_action_tag_e tag) {
         if(wbCount>=sizeof(wbActions))return false;
         wbActions[(wbHead+wbCount++)%sizeof(wbActions)]=code;
     }
+    wbWakeActions();
     return true;
 }
 unsigned char wb_next_action(void){
@@ -191,7 +235,7 @@ bool wb_watch_reload(void){
     if(sigaction(SIGUSR2,&action,&wbPrior)!=0)return false;
     wbSignal=dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,SIGUSR2,0,dispatch_get_main_queue());
     if(!wbSignal){sigaction(SIGUSR2,&wbPrior,NULL);return false;}
-    dispatch_source_set_event_handler(wbSignal,^{ if(wbSignal)wbPendingReload=true; if(testing)fprintf(stderr,"Reload received SIGUSR2\n"); });
+    dispatch_source_set_event_handler(wbSignal,^{ if(wbSignal){wbPendingReload=true;wbWakeActions();} if(testing)fprintf(stderr,"Reload received SIGUSR2\n"); });
     dispatch_resume(wbSignal);
     return true;
 }

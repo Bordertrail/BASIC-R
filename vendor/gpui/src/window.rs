@@ -3556,6 +3556,14 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
+    /// A thumbnail of this frame and its original backing size. Platforms
+    /// with a GPU scaler read back only the smaller texture.
+    #[cfg(target_os = "macos")]
+    pub fn render_thumbnail(&self, max_width: u32) -> anyhow::Result<(image::RgbaImage, [u32; 2])> {
+        self.platform_window
+            .render_thumbnail(&self.rendered_frame.scene, max_width)
+    }
+
     /// Borrows the most recently rendered frame's scene, so benchmarks can validate their
     /// output and report batch counts without cloning it.
     #[cfg(feature = "bench-support")]

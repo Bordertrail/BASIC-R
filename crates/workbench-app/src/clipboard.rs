@@ -2,6 +2,7 @@
 //! worker serializes capture, preference writes, clear and preview reads.
 use super::*;
 pub(super) mod settings;
+pub(super) mod thumbnail;
 use ghostty_host::{
     history::{self, Board},
     titles::{self, ClosePrompt},
@@ -14,6 +15,7 @@ use std::{
     },
     time::Instant,
 };
+use thumbnail::{Decoded, Thumbnail};
 use workbench_services::clipboard::{Capture, Entry, History, Kind as Clip, Payload, Preferences};
 use workbench_services::clipboard::{DEFAULT_SHORTCUT, valid_shortcut};
 
@@ -50,15 +52,20 @@ type Response = (Pending, io::Result<Reply>);
 enum Reply {
     Saved,
     Entries(Vec<Entry>),
-    Preview(i64, Preview),
+    Preview(i64, Preview<Decoded>),
     Copy(Payload),
     Cleared,
 }
-enum Preview {
-    Image(Arc<Image>),
+enum Preview<I = Entity<Thumbnail>> {
+    Image(I),
     Text(String),
 }
-fn worker(store: Store, commands: Receiver<Request>, results: Sender<Response>) {
+fn worker(
+    store: Store,
+    commands: Receiver<Request>,
+    results: Sender<Response>,
+    renderer: SvgRenderer,
+) {
     let mut db = None;
     for cmd in commands {
         let pending = cmd.pending();
@@ -84,10 +91,8 @@ fn worker(store: Store, commands: Receiver<Request>, results: Sender<Response>) 
                 Request::Preview(id) => {
                     let p = db.read(id)?;
                     let preview = match p.kind {
-                        Clip::Png | Clip::Tiff => history::thumbnail(&p.data)
-                            .map(|data| {
-                                Preview::Image(Arc::new(Image::from_bytes(ImageFormat::Png, data)))
-                            })
+                        Clip::Png | Clip::Tiff => Decoded::decode(&p.data, renderer.clone())
+                            .map(Preview::Image)
                             .unwrap_or_else(|| Preview::Text(tr("无法预览图片").into())),
                         _ => Preview::Text(p.preview()?),
                     };
@@ -117,6 +122,7 @@ struct Recorder {
     entries: Vec<Entry>,
     selected: Option<i64>,
     preview: Option<Preview>,
+    preview_pending: bool,
     message: Option<String>,
     send: Sender<Request>,
     receive: Receiver<Response>,
@@ -142,7 +148,8 @@ pub(super) fn install(engine: Engine, store: Store, cx: &mut App) {
     let (send, commands) = mpsc::channel();
     let (results, receive) = mpsc::channel();
     let storage = store.clone();
-    std::thread::spawn(move || worker(storage, commands, results));
+    let renderer = cx.svg_renderer();
+    std::thread::spawn(move || worker(storage, commands, results, renderer));
     let hotkey = engine.history_key();
     let combo = prefs
         .shortcut
@@ -177,6 +184,7 @@ pub(super) fn install(engine: Engine, store: Store, cx: &mut App) {
             entries: vec![],
             selected: None,
             preview: None,
+            preview_pending: false,
             message,
             send,
             receive,
@@ -204,6 +212,7 @@ impl Recorder {
             Pending::Push => self.writing = false,
             Pending::Clear => self.clearing = false,
             Pending::Copy => self.copying = false,
+            Pending::Preview(_) => self.preview_pending = false,
             _ => (),
         }
     }
@@ -213,7 +222,8 @@ impl Recorder {
         if let Some(e) = self.entries.iter().find(|e| Some(e.id) == id) {
             if e.kind == Clip::Unavailable {
                 self.preview = Some(Preview::Text(e.label.clone()));
-            } else if self.showing {
+            } else if self.showing && !self.preview_pending {
+                self.preview_pending = true;
                 self.request(Request::Preview(e.id));
             }
         }
@@ -241,6 +251,9 @@ impl Recorder {
             self.settled(pending);
             if matches!(pending,Pending::Preview(id) if self.selected!=Some(id)||!self.showing||self.clearing)
             {
+                if self.showing && !self.clearing && self.preview.is_none() {
+                    self.select(self.selected);
+                }
                 continue;
             }
             match reply {
@@ -257,7 +270,10 @@ impl Recorder {
                 }
                 Ok(Reply::Preview(id, content)) => {
                     if self.showing && self.selected == Some(id) {
-                        self.preview = Some(content);
+                        self.preview = Some(match content {
+                            Preview::Image(decoded) => Preview::Image(decoded.attach(cx)),
+                            Preview::Text(text) => Preview::Text(text),
+                        });
                     }
                 }
                 Ok(Reply::Copy(payload)) => {
@@ -650,7 +666,7 @@ impl Render for Panel {
                 .border_color(separator);
             panel = panel.child(list).child(match &r.preview {
                 Some(Preview::Image(image)) => preview.flex().justify_center().child(
-                    img(image.clone())
+                    img(image.read(cx).pixels())
                         .size_full()
                         .max_w(px(420.))
                         .max_h(px(160.))

@@ -22,6 +22,8 @@ bash scripts/test_pasteboard.sh
 ruler_dir=$(mktemp -d "$PWD/target/ruler.XXXXXX")
 xcrun clang -fobjc-arc -Wall -Werror -framework AppKit scripts/test_ruler.m -o "$ruler_dir/check"
 "$ruler_dir/check"
+xcrun clang -fobjc-arc -Wall -Werror -framework AppKit -framework IOSurface -framework QuartzCore scripts/test_overview_thumbnail.m -o "$ruler_dir/overview-thumbnail"
+"$ruler_dir/overview-thumbnail"
 xcrun swiftc -module-cache-path "$PWD/target/intent-modules" native/NotificationDuration.swift scripts/test_notification_duration.swift -o "$ruler_dir/notification-duration"
 for lang in zh-Hans en; do
     "$ruler_dir/notification-duration" -AppleLanguages "($lang)" -AppleLocale "$lang"

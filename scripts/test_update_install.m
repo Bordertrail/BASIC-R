@@ -2,6 +2,8 @@
 #import <AppKit/AppKit.h>
 static NSWindow *wbQuick;
 static const bool testing=false;
+static unsigned wakeups;
+static void wbWakeActions(void){wakeups++;}
 #include "../native/updates.inc"
 
 int main(void) {
@@ -53,6 +55,7 @@ int main(void) {
                     }
                 }
                 if(wbDriver.ticket==last)return;
+                if(!wakeups)exit(15);
                 last=wbDriver.ticket;
                 fprintf(stderr,"Sparkle test phase=%ld ticket=%llu detail=%s\n",wbDriver.phase,last,
                     wbDriver.detail.UTF8String ?: "");

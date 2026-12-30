@@ -260,12 +260,16 @@ impl Hit {
     }
     pub fn context(&self, root: &Path) -> io::Result<Vec<PreviewLine>> {
         let doc = Document::read(root, &self.path)?;
+        Ok(self.context_in(&doc.text, 0))
+    }
+    fn context_in(&self, text: &str, base: usize) -> Vec<PreviewLine> {
         let first = self.line.saturating_sub(5);
-        let context: Vec<_> = lines(&doc.text, self.regex)
+        let context: Vec<_> = lines(text, self.regex)
             .enumerate()
-            .skip(first)
-            .take(self.line + 4 - first)
+            .skip(first - base)
+            .take(self.line.saturating_add(4) - first)
             .map(|(i, (_, line))| {
+                let i = i + base;
                 let verified = if i + 1 == self.line {
                     self.verified(line)
                 } else {
@@ -289,10 +293,59 @@ impl Hit {
             })
             .collect();
         if context.iter().any(|line| line.number == self.line) {
-            Ok(context)
+            context
         } else {
-            Ok(Vec::new())
+            Vec::new()
         }
+    }
+}
+
+const CONTEXT_STRIDE: usize = 64;
+#[derive(Default, Clone)]
+pub struct ContextCache(Option<std::sync::Arc<ContextFile>>);
+struct ContextFile {
+    root: PathBuf,
+    stamp: files::operations::ReviewedEntry,
+    regex: bool,
+    text: String,
+    blocks: Vec<u32>,
+}
+impl ContextCache {
+    /// One bounded text file, only for the lifetime of this query. The
+    /// document opened for a jump/replace still comes directly from disk.
+    pub fn preview(&mut self, root: &Path, hit: &Hit) -> io::Result<Vec<PreviewLine>> {
+        let Ok(stamp) = files::operations::ReviewedEntry::capture(root, &hit.path) else {
+            self.0 = None;
+            return hit.context(root);
+        };
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|f| f.stamp != stamp || f.regex != hit.regex || f.root != root)
+        {
+            self.0 = None;
+            let text = Document::read(root, &hit.path)?.text;
+            if stamp.verify(root, &hit.path).is_err() {
+                return hit.context(root);
+            }
+            let blocks = lines(&text, hit.regex)
+                .step_by(CONTEXT_STRIDE)
+                .map(|(pos, _)| pos as u32)
+                .collect();
+            self.0 = Some(std::sync::Arc::new(ContextFile {
+                stamp,
+                root: root.to_owned(),
+                regex: hit.regex,
+                text,
+                blocks,
+            }));
+        }
+        let file = self.0.as_ref().unwrap();
+        let block = hit.line.saturating_sub(5) / CONTEXT_STRIDE;
+        let Some(&start) = file.blocks.get(block) else {
+            return Ok(vec![]);
+        };
+        Ok(hit.context_in(&file.text[start as usize..], block * CONTEXT_STRIDE))
     }
 }
 

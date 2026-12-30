@@ -10,6 +10,60 @@ pub(super) struct Display {
     zoom: u32,
 }
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Default)]
+pub(super) struct Queue {
+    running: Option<Arc<AtomicBool>>,
+    latest: Option<RenderJob>,
+    // Reuse only the emptied control in this same window while navigating.
+    idle: Option<(u64, Pane)>,
+}
+struct RenderJob {
+    id: u64,
+    path: PathBuf,
+    format: Format,
+    sheet: usize,
+    page: usize,
+    data: Option<Arc<Viewer>>,
+    source: String,
+    english: bool,
+    css: Option<String>,
+}
+type RenderResult = std::io::Result<(Option<Arc<Viewer>>, String)>;
+
+impl RenderJob {
+    fn run(self, cancel: &AtomicBool) -> RenderResult {
+        let current = || !cancel.load(Ordering::Relaxed);
+        let error = || std::io::Error::other("无法加载预览");
+        if !current() {
+            return Err(error());
+        }
+        let data = match (self.data, self.format) {
+            (None, Format::Csv | Format::Svg) => {
+                Some(Arc::new(Viewer::from_text(self.format, &self.source)?))
+            }
+            (existing, _) => existing,
+        };
+        if !current() {
+            return Err(error());
+        }
+        let mut html = if let Some(data) = &data {
+            data.render(self.sheet, self.page, self.english)?
+        } else {
+            self.format
+                .render_if(self.source, self.english, current)
+                .ok_or_else(error)?
+        };
+        if let Some(css) = self.css
+            && let Some(at) = html.find("</style>")
+        {
+            html.insert_str(at, &css);
+        }
+        Ok((data, html))
+    }
+}
+
 const ZOOM: [u32; 5] = [0, 50, 100, 200, 400];
 
 fn zoom_labels() -> [&'static str; 5] {
@@ -211,51 +265,108 @@ impl Workbench {
         let css = (format != Format::Html)
             .then(|| cx.global::<fonts::Typography>().0.css() + &theme::css());
         self.browser.preview_css.clone_from(&css);
-        let english = language::english_enabled();
+        let request = RenderJob {
+            id,
+            path,
+            format,
+            sheet,
+            page,
+            data,
+            source,
+            english: language::english_enabled(),
+            css,
+        };
+        if let Some(cancel) = &self.browser.renders.running {
+            cancel.store(true, Ordering::Relaxed);
+            self.browser.renders.latest = Some(request);
+        } else {
+            self.start_render(request, cx);
+        }
+    }
+
+    pub(crate) fn ensure_web(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.web.is_none() {
+            self.web = Some(match self.browser.renders.idle.take() {
+                Some((_, web)) => web,
+                None => {
+                    let web = self.engine.pane(Kind::Preview, w, cx);
+                    Self::reserve_pane(&web);
+                    web
+                }
+            });
+        }
+    }
+
+    // Call after cancel_preview increments the generation and the find bar
+    // has detached. Release document data immediately, but avoid starting
+    // another WebContent process on each fast tab / source transition.
+    pub(super) fn retire_web(&mut self, cx: &mut Context<Self>) {
+        let Some(web) = self.web.take() else { return };
+        web.clear_preview();
+        let generation = self.browser.rendering;
+        self.browser.renders.idle = Some((generation, web));
         cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(750))
+                .await;
+            let _ = this.update(cx, |s, _| {
+                let idle = &mut s.browser.renders.idle;
+                if matches!(idle, Some((id, _)) if *id == generation) {
+                    *idle = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_preview(&mut self) {
+        self.browser.rendering += 1;
+        self.browser.rendering_pending = false;
+        self.browser.renders.latest = None;
+        if let Some(cancel) = &self.browser.renders.running {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn start_render(&mut self, request: RenderJob, cx: &mut Context<Self>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.browser.renders.running = Some(cancel.clone());
+        let host = self.host_window;
+        let (id, sheet, page) = (request.id, request.sheet, request.page);
+        let path = request.path.clone();
+        cx.spawn(async move |_, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let data = match (data, format) {
-                        (None, Format::Csv | Format::Svg) => {
-                            Some(Arc::new(Viewer::from_text(format, &source)?))
-                        }
-                        (existing, _) => existing,
-                    };
-                    let mut html = if let Some(data) = &data {
-                        data.render(sheet, page, english)
-                    } else {
-                        format
-                            .render(source, english)
-                            .ok_or_else(|| std::io::Error::other("无法加载预览"))?
-                    };
-                    if let Some(css) = css
-                        && let Some(at) = html.find("</style>")
-                    {
-                        html.insert_str(at, &css);
-                    }
-                    Ok::<_, std::io::Error>((data, html))
-                })
+                .spawn(async move { request.run(&cancel) })
                 .await;
-            let _ = this.update(cx, |s, cx| {
-                if s.browser.rendering != id {
+            let _ = host.update(cx, |s, w, cx| {
+                s.browser.renders.running = None;
+                if let Some(next) = s.browser.renders.latest.take() {
+                    s.start_render(next, cx);
+                    return;
+                }
+                if s.browser.rendering != id || !s.preview {
                     return;
                 }
                 s.browser.rendering_pending = false;
-                if !s.preview {
-                    return;
-                }
+                s.ensure_web(w, cx);
                 let result = result.and_then(|(data, html)| {
                     if !s.web.as_ref().is_some_and(|web| {
                         web.preview(
                             &s.session.root,
                             &path,
                             html,
-                            matches!(data.as_deref(), Some(Viewer::Picture { .. })),
+                            match data.as_deref() {
+                                Some(Viewer::Picture { mime, bytes, .. }) => {
+                                    Some((*mime, bytes.clone()))
+                                }
+                                _ => None,
+                            },
                         )
                     }) {
                         return Err(std::io::Error::other("无法加载预览"));
                     }
+                    s.browser.preview_error = None;
                     s.browser.display = Display {
                         data,
                         sheet,
@@ -265,17 +376,27 @@ impl Workbench {
                     Ok(())
                 });
                 if let Err(error) = result {
-                    s.browser.error = Some(error.to_string());
                     if s.browser
-                        .document
+                        .display
+                        .data
                         .as_ref()
-                        .is_some_and(|d| d.viewer.is_some())
+                        .is_some_and(|data| matches!(data.as_ref(), Viewer::Table { .. }))
                     {
-                        if let Some(web) = &s.web {
-                            web.load("");
-                        }
+                        // Retain the last valid page when a sibling fails to load.
+                        s.browser.preview_error = Some(error.to_string());
                     } else {
-                        s.show_source();
+                        s.browser.error = Some(error.to_string());
+                        if s.browser
+                            .document
+                            .as_ref()
+                            .is_some_and(|d| d.viewer.is_some())
+                        {
+                            if let Some(web) = &s.web {
+                                web.clear_preview();
+                            }
+                        } else {
+                            s.show_source(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -386,9 +507,9 @@ impl Workbench {
             Viewer::Table { sheets, .. } => {
                 let sheet = sheets.get(display.sheet)?;
                 Some(if language::english_enabled() {
-                    format!("{} rows × {} columns", sheet.row_count(), sheet.columns)
+                    format!("{} rows × {} columns", sheet.row_count(), sheet.columns())
                 } else {
-                    format!("{} 行 × {} 列", sheet.row_count(), sheet.columns)
+                    format!("{} 行 × {} 列", sheet.row_count(), sheet.columns())
                 })
             }
         }
@@ -522,6 +643,37 @@ impl Workbench {
                 for &(file, data) in samples {
                     assert_eq!(fs::read(root.join(file)).unwrap(), data);
                 }
+                let identity = self.web.as_ref().unwrap().view.focus_handle(cx);
+                self.close_tabs(Path::new("缩略图.jpeg"), Scope::All, w, cx);
+                assert!(self.web.is_none() && self.browser.document.is_none());
+                assert!(self.browser.display.data.is_none());
+                assert!(self.browser.renders.idle.is_some());
+                self.ensure_web(w, cx);
+                assert!(self.browser.renders.idle.is_none());
+                assert!(self.web.as_ref().unwrap().view.focus_handle(cx) == identity);
+                self.reset_document_preview(cx);
+            }
+            55 if self.browser.renders.idle.is_some() => return false,
+            55 => {
+                assert!(self.web.is_none());
+                self.visit("销售.xlsx".into(), None, w, cx);
+            }
+            56 if !ready("销售.xlsx") => return false,
+            56 => {
+                for i in 0..18 {
+                    self.display_preview(Format::Excel, i % 2, 0, cx);
+                }
+                let queue = &self.browser.renders;
+                assert!(queue.running.as_ref().unwrap().load(Ordering::Relaxed));
+                assert_eq!(queue.latest.as_ref().unwrap().sheet, 1);
+            }
+            57 if !ready("销售.xlsx") || self.browser.display.sheet != 1 => return false,
+            57 => {
+                let queue = &self.browser.renders;
+                assert!(queue.running.is_none() && queue.latest.is_none());
+                assert!(self.browser.preview_error.is_none());
+                eprintln!("Viewer rapid_latest=true");
+                eprintln!("Viewer reuse=true retired=true reopen=true");
                 eprintln!(
                     "Viewer CSV source=true saved=true pages=true Excel xls=true sheets=true images=true unchanged=true malformed=true"
                 );

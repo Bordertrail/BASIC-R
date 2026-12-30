@@ -1,4 +1,5 @@
 use super::*;
+use crate::clipboard::thumbnail::{Decoded, Thumbnail};
 use ghostty_host::{
     terminal_clip::{Reason, Request},
     titles::{self, SheetAction},
@@ -8,15 +9,12 @@ use std::sync::Arc;
 pub(super) struct Review {
     source: u64,
     request: Request,
-    image: Option<Arc<Image>>,
+    image: Option<Arc<Vec<u8>>>,
     host: Option<WindowHandle<ClipHost>>,
 }
 impl Review {
     fn new(source: u64, mut request: Request, host: Option<WindowHandle<ClipHost>>) -> Self {
-        let image = request
-            .image
-            .take()
-            .map(|data| Arc::new(Image::from_bytes(ImageFormat::Png, data)));
+        let image = request.image.take().map(Arc::new);
         Self {
             source,
             request,
@@ -27,7 +25,8 @@ impl Review {
     fn ready(&self, cx: &mut App) -> bool {
         self.host.is_some_and(|h| {
             h.update(cx, |s, w, _| {
-                s.displayed.get() == self.request.token
+                s.decode.is_none()
+                    && s.displayed.get() == self.request.token
                     && s.token == self.request.token
                     && titles::config_sheet(w, s.parent, SheetAction::Attached)
             })
@@ -40,7 +39,8 @@ struct ClipHost {
     parent: isize,
     focus: FocusHandle,
     preview: Pane,
-    image: Option<Arc<Image>>,
+    image: Option<Entity<Thumbnail>>,
+    decode: Option<Task<()>>,
     reason: Reason,
     token: u64,
     displayed: std::rc::Rc<std::cell::Cell<u64>>,
@@ -49,14 +49,30 @@ struct ClipHost {
 impl ClipHost {
     fn show(&mut self, r: &Review, w: &mut Window, cx: &mut Context<Self>) {
         self.token = r.request.token;
-        self.image = r.image.clone();
+        self.displayed.set(0);
+        self.image = None;
+        self.decode = None;
         self.reason = r.request.reason;
         self.remember = r.request.remember_allowed.then_some(r.request.remember);
-        self.preview.clip_text(if self.image.is_none() {
-            &r.request.text
-        } else {
-            ""
-        });
+        self.preview.clip_text(&r.request.text);
+        if let Some(data) = r.image.clone() {
+            let token = self.token;
+            let renderer = cx.svg_renderer();
+            self.decode = Some(cx.spawn(async move |this, cx| {
+                let decoded = cx
+                    .background_executor()
+                    .spawn(async move { Decoded::decode(&data, renderer) })
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.token == token {
+                        s.image = decoded.map(|image| image.attach(cx));
+                        s.decode = None;
+                        s.displayed.set(0);
+                        cx.notify();
+                    }
+                });
+            }));
+        }
         w.set_window_title(match self.reason {
             Reason::Paste => "Warning: Potentially Unsafe Paste",
             _ => "Authorize Clipboard Access",
@@ -67,7 +83,10 @@ impl ClipHost {
         let Some(child) = w.window_handle().downcast::<Self>() else {
             return;
         };
-        if self.token != token || self.displayed.get() != token {
+        if self.token != token
+            || self.displayed.get() != token
+            || (self.decode.is_some() && matches!(op, Op::Confirm | Op::ClipRemember))
+        {
             return;
         }
         let owner = self.owner;
@@ -170,7 +189,7 @@ impl Render for ClipHost {
         let area = div().flex_1().min_h_0();
         root = root.child(if let Some(image) = self.image.as_ref() {
             area.px(px(16.)).child(
-                img(image.clone())
+                img(image.read(cx).pixels())
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             )
@@ -304,6 +323,7 @@ impl Workbench {
                         focus,
                         preview,
                         image: None,
+                        decode: None,
                         reason: Reason::Read,
                         token: 0,
                         displayed: Default::default(),

@@ -189,7 +189,27 @@ impl Workbench {
                     } else {
                         vec![]
                     };
-                    Ok::<_, std::io::Error>((repo, items))
+                    let mut marks = std::collections::HashMap::<PathBuf, char>::new();
+                    if let Some(r) = &repo {
+                        for change in &r.status.changes {
+                            if worker.discarded() {
+                                return Err(std::io::ErrorKind::Interrupted.into());
+                            }
+                            let Some(mark) = change.tree_mark() else {
+                                continue;
+                            };
+                            let file = r.root.join(&change.path);
+                            if let Some(relative) =
+                                file.strip_prefix(&root).ok().and_then(|path| path.to_str())
+                            {
+                                marks.insert(
+                                    workbench_services::collation::display_key(relative).into(),
+                                    mark,
+                                );
+                            }
+                        }
+                    }
+                    Ok::<_, std::io::Error>((repo, items, marks))
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
@@ -204,26 +224,15 @@ impl Workbench {
                     }
                     return;
                 }
-                q.marks.clear();
                 match result {
-                    Ok((repo, items)) => {
-                        if let Some(r) = &repo {
-                            q.marks.extend(r.status.changes.iter().filter_map(|change| {
-                                let file = r.root.join(&change.path);
-                                Some((
-                                    workbench_services::collation::display_key(
-                                        file.strip_prefix(&s.session.root).ok()?.to_str()?,
-                                    )
-                                    .into(),
-                                    change.tree_mark()?,
-                                ))
-                            }));
-                        }
+                    Ok((repo, items, marks)) => {
+                        q.marks = marks;
                         q.repo = repo;
                         q.branches = items;
                         q.filter();
                     }
                     Err(e) => {
+                        q.marks = Default::default();
                         q.repo = None;
                         q.branches.clear();
                         q.filter();

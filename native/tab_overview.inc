@@ -117,6 +117,7 @@ enum { WBOverviewPending=-1, WBOverviewCancel=-2, WBOverviewNew=-3, WBOverviewCl
         self.previous=w.nextResponder;
         self.nextResponder=self.previous;
         w.nextResponder=self;
+        if(self.escape)[NSEvent removeMonitor:self.escape];
         __weak WBTabOverview *weak=self;
         self.escape=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event){
             WBTabOverview *o=weak;
@@ -162,6 +163,16 @@ bool wb_overview_start(void *ptr){
     o.wasVisible=w.tabGroup.tabBarVisible;
     o.choice=WBOverviewPending;
     o.windows=[NSMutableArray array];
+    __weak WBTabOverview *weak=o;
+    o.escape=[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event){
+        WBTabOverview *pending=weak;
+        if(pending && !pending.started && pending.owner==NSApp.keyWindow && event.keyCode==53){
+            [pending choose:WBOverviewCancel];
+            wbWakeWindow(pending.owner);
+            return nil;
+        }
+        return event;
+    }];
     objc_setAssociatedObject(w,&wbOverviewKey,o,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [NSNotificationCenter.defaultCenter addObserver:o selector:@selector(willClose:) name:NSWindowWillCloseNotification object:w];
     return true;
@@ -193,7 +204,7 @@ typedef struct {void *view;float frame[4],clip[4];} WBPageLayer;
 static CGRect wbLayerBounds(const float *r,uint32_t height){
     return CGRectMake(r[0],height-r[1]-r[3],r[2],r[3]);
 }
-static void wbDrawPageLayer(CGContextRef ctx,NSWindow *w,const WBPageLayer *layer,uint32_t height){
+static void wbDrawPageLayer(CGContextRef ctx,NSWindow *w,const WBPageLayer *layer,uint32_t height,CGFloat ratio){
     NSView *view=(__bridge NSView *)layer->view;
     CGRect frame=wbLayerBounds(layer->frame,height);
     CGRect clip=CGRectIntersection(frame,wbLayerBounds(layer->clip,height));
@@ -201,7 +212,7 @@ static void wbDrawPageLayer(CGContextRef ctx,NSWindow *w,const WBPageLayer *laye
     CGContextSaveGState(ctx);
     CGContextClipToRect(ctx,clip);
     if([view isKindOfClass:WBTerminal.class]){
-        CGImageRef image=wbPaneImage((WBTerminal *)view,NSWidth(frame),NSHeight(frame));
+        CGImageRef image=wbOverviewImage((WBTerminal *)view,NSWidth(frame)*ratio,NSHeight(frame)*ratio);
         if(image){CGContextDrawImage(ctx,frame,image);CGImageRelease(image);}
     } else if([view isKindOfClass:WKWebView.class]){
         NSImage *image=objc_getAssociatedObject(view,&wbWebThumbnail);
@@ -214,7 +225,8 @@ static void wbDrawPageLayer(CGContextRef ctx,NSWindow *w,const WBPageLayer *laye
     }
     CGContextRestoreGState(ctx);
 }
-bool wb_overview_page(void *ptr,const char *name,const uint8_t *rgba,uint32_t width,uint32_t height,double header,
+bool wb_overview_page(void *ptr,const char *name,const uint8_t *rgba,uint32_t width,uint32_t height,
+                      uint32_t originalWidth,uint32_t originalHeight,double header,
                       const WBPageLayer *layers,size_t count){
     NSView *host=(__bridge NSView *)ptr;
     NSWindow *w=host.window;
@@ -223,32 +235,36 @@ bool wb_overview_page(void *ptr,const char *name,const uint8_t *rgba,uint32_t wi
     wbTraceOverview(rgba?@"image":@"active",w);
     if(!rgba){[o.windows addObject:w];return true;}
     @autoreleasepool {
-        if(!width || !height)return false;
-        CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGContextRef ctx=CGBitmapContextCreate(NULL,width,height,8,(size_t)width*4,space,
-            kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
-        CGColorSpaceRelease(space);
-        if(!ctx)return false;
-        memcpy(CGBitmapContextGetData(ctx),rgba,(size_t)width*height*4);
-        CGFloat scale=w.backingScaleFactor;
-        for(size_t i=0;i<count;i++)wbDrawPageLayer(ctx,w,&layers[i],height);
-        CGImageRef raw=CGBitmapContextCreateImage(ctx);
-        CGContextRelease(ctx);
-        if(!raw)return false;
-        CGFloat skip=MIN(round(scale*header),height-1);
-        CGImageRef cropped=CGImageCreateWithImageInRect(raw,CGRectMake(0,skip,width,height-skip));
-        CGImageRelease(raw);
-        if(!cropped)return false;
-        // Store only a window-scale thumbnail, never a disk or clipboard copy.
-        CGFloat ratio=MIN(1.,1000./width);
-        NSSize size=NSMakeSize(round(width*ratio),MAX(1,round((height-skip)*ratio)));
+        if(!width || !height || !originalWidth || !originalHeight)return false;
+        // The provider borrows Rust's readback only for this synchronous draw.
+        // Composite into the final bitmap. There is no full-size context or
+        // cropped copy, even on a system without a Metal image scaler.
+        CGFloat skip=MIN(round(w.backingScaleFactor*header),originalHeight-1);
+        CGFloat ratio=MIN(1.,1000./originalWidth);
+        NSSize size=NSMakeSize(round(originalWidth*ratio),MAX(1,round((originalHeight-skip)*ratio)));
         NSBitmapImageRep *rep=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:size.width
             pixelsHigh:size.height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
             colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+        if(!rep)return false;
         NSGraphicsContext *context=[NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-        CGContextSetInterpolationQuality(context.CGContext,kCGInterpolationHigh);
-        CGContextDrawImage(context.CGContext,CGRectMake(0,0,size.width,size.height),cropped);
-        CGImageRelease(cropped);
+        CGContextRef ctx=context.CGContext;
+        if(!ctx)return false;
+        CGDataProviderRef provider=CGDataProviderCreateWithData(NULL,rgba,(size_t)width*height*4,NULL);
+        if(!provider)return false;
+        CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGImageRef raw=CGImageCreate(width,height,8,32,(size_t)width*4,space,
+            kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big,provider,NULL,YES,kCGRenderingIntentDefault);
+        CGColorSpaceRelease(space);
+        CGDataProviderRelease(provider);
+        if(!raw)return false;
+        CGContextSaveGState(ctx);
+        CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
+        CGContextScaleCTM(ctx,size.width/originalWidth,size.height/(originalHeight-skip));
+        CGContextDrawImage(ctx,CGRectMake(0,0,originalWidth,originalHeight),raw);
+        CGContextFlush(ctx);
+        CGImageRelease(raw);
+        for(size_t i=0;i<count;i++)wbDrawPageLayer(ctx,w,&layers[i],originalHeight,ratio);
+        CGContextRestoreGState(ctx);
         NSImage *image=[[NSImage alloc] initWithSize:size];
         [image addRepresentation:rep];
         WBPreviewWindow *tab=[[WBPreviewWindow alloc] initWithContentRect:w.frame
@@ -269,11 +285,17 @@ bool wb_overview_page(void *ptr,const char *name,const uint8_t *rgba,uint32_t wi
         return true;
     }
 }
+bool wb_overview_preparing(void *ptr){
+    NSWindow *w=[(__bridge NSView *)ptr window];
+    WBTabOverview *o=wbOverview(w);
+    return o && !o.started && !o.finishing && o.choice==WBOverviewPending && w.keyWindow && !w.attachedSheet;
+}
 void wb_overview_show(void *ptr,bool ready){
     WBTabOverview *o=wbOverview([(__bridge NSView *)ptr window]);
     wbTraceOverview(ready?@"ready":@"failed",o.owner);
     dispatch_async(dispatch_get_main_queue(),^{
-        if(ready && [o.windows containsObject:o.owner])[o present];
+        if(!o || o.finishing || o.started)return;
+        if(ready && o.choice==WBOverviewPending && [o.windows containsObject:o.owner])[o present];
         else {o.started=YES;o.choice=WBOverviewCancel;}
     });
 }
@@ -281,6 +303,7 @@ bool wb_overview_close(void *ptr){
     NSWindow *w=[(__bridge NSView *)ptr window];
     WBTabOverview *o=wbOverview(w);
     if(!o || o.finishing)return false;
+    if(!o.started){[o choose:WBOverviewCancel];wbWakeWindow(w);return true;}
     NSUInteger index=[o.windows indexOfObjectIdenticalTo:w];
     if(index!=NSNotFound)dispatch_async(dispatch_get_main_queue(),^{[o choose:WBOverviewClose-(NSInteger)index];});
     return true;
@@ -289,7 +312,12 @@ NSInteger wb_overview_poll(void *ptr,bool valid){
     NSWindow *w=[(__bridge NSView *)ptr window];
     WBTabOverview *o=wbOverview(w);
     if(!o)return WBOverviewCancel;
-    if(!o.started || o.finishing)return WBOverviewPending;
+    if(o.finishing)return WBOverviewPending;
+    if(!o.started){
+        if(valid && wb_overview_preparing(ptr))return WBOverviewPending;
+        o.choice=WBOverviewCancel;
+        o.started=YES;
+    }
     wbTraceOverview(@"poll",w);
     if(valid && w.tabGroup.overviewVisible){o.shown=YES;return WBOverviewPending;}
     if(valid && !o.shown && o.choice==WBOverviewPending && NSProcessInfo.processInfo.systemUptime<o.deadline)

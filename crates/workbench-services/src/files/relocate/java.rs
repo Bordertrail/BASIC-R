@@ -31,7 +31,7 @@ pub struct Java {
     new: String,
     name: String,
     peers: BTreeSet<String>,
-    original: Vec<u8>,
+    original: std::sync::Arc<crate::files::FileBytes>,
 }
 impl Java {
     pub fn new(root: &Path, doc: &Document, to: &Path) -> io::Result<Option<Self>> {

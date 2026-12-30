@@ -2,6 +2,8 @@
 #import <AppKit/AppKit.h>
 static NSWindow *wbQuick;
 static const bool testing=false;
+static unsigned wakeups;
+static void wbWakeActions(void){wakeups++;}
 #include "../native/updates.inc"
 
 static void drain(void){
@@ -29,6 +31,9 @@ static int checkTitle(void){
         fprintf(stderr,"button=%d attached=%d bar=%d\n",button!=nil,button.window==window,button.bar!=nil);
         return 7;
     }
+    unsigned before=wakeups;
+    [button pressed:nil];
+    if(wakeups!=before+1)return 10;
     NSWindowStyleMask saved=window.styleMask;
     for(int pass=0;pass<3;pass++){
         window.styleMask=saved&~(NSWindowStyleMaskTitled|NSWindowStyleMaskResizable);
@@ -54,6 +59,7 @@ static int checkFeeds(void){
     int request=0;
     for(NSNumber *tip in @[@NO,@YES,@NO,@YES,@NO,@YES,@NO]){
         request++;
+        unsigned before=wakeups;
         NSString *key=tip.boolValue?@"WBTipFeedURL":@"SUFeedURL";
         NSString *feed=[NSBundle.mainBundle objectForInfoDictionaryKey:key];
         if(![feed hasPrefix:@"http://127.0.0.1:"] || wb_check_updates(false,tip.boolValue))return 20;
@@ -65,7 +71,7 @@ static int checkFeeds(void){
         fprintf(stderr,"feed=%s phase=%ld detail=%s busy=%d\n",key.UTF8String,wbDriver.phase,
             wbDriver.detail.UTF8String ?: "",wbUpdater.sessionInProgress);
         NSInteger expected=request==4 || request==5 ? 5 : request==6 ? 4 : 3;
-        if(wbDriver.phase!=expected)return 22;
+        if(wbDriver.phase!=expected || wakeups==before)return 22;
         if(expected==3 && ![wbDriver.detail isEqual:tip.boolValue?@"2.2":@"2.1"])return 25;
         if(expected==5 && !wbDriver.detail.length)return 26;
         if(expected==4 && wbDriver.detail.length)return 27;

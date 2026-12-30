@@ -6,19 +6,27 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-16.4.app ]]; then
 fi
 features=()
 case "${1:-}" in
-    "") profile=debug; build=dev; output=dist ;;
-    --release) profile=release; build=release; output=dist/release ;;
-    --metrics) profile=release; build=release; output=target/metrics; features=(--features startup-metrics) ;;
+    "") build=dev; output=dist ;;
+    --release) build=release; output=dist/release ;;
+    --metrics) build=release; output=target/metrics; features=(--features startup-metrics) ;;
     *) echo "Usage: $0 [--release|--metrics]" >&2; exit 2 ;;
 esac
 destination="${WB_BUNDLE:-$output/BASIC-R.app}"
 app=$(python3 scripts/bundle.py stage "$destination")
 scripts/engine.sh
-metadata=$(cargo build --locked -p workbench-app --profile "$build" ${features[@]+"${features[@]}"} --message-format=json-render-diagnostics |
+# Stage the executable and metadata from the same Cargo invocation, including
+# when a release or a measurement build uses its own CARGO_TARGET_DIR.
+artifacts=$(cargo build --locked -p workbench-app --bin workbench-app --profile "$build" ${features[@]+"${features[@]}"} --message-format=json-render-diagnostics |
     python3 -c 'import sys,json
-paths=[item["out_dir"] for item in map(json.loads,sys.stdin) if item["reason"]=="build-script-executed" and "/crates/workbench-app#" in item["package_id"]]
-if len(paths)!=1: raise SystemExit("Unable to locate App Intents metadata")
-print(paths[0])')
+items=[item for item in map(json.loads,sys.stdin) if "/crates/workbench-app#" in item.get("package_id", "")]
+paths=[item["out_dir"] for item in items if item["reason"]=="build-script-executed"]
+binaries=[item["executable"] for item in items if item["reason"]=="compiler-artifact" and item.get("executable") and item["target"]["name"]=="workbench-app"]
+if len(paths)!=1 or len(binaries)!=1 or any("\n" in s for s in paths+binaries):
+    raise SystemExit("Unable to locate matching BASIC-R executable and App Intents metadata")
+print(paths[0])
+print(binaries[0])')
+metadata=${artifacts%$'\n'*}
+executable=${artifacts##*$'\n'}
 res="$app/Contents/Resources"
 mkdir -p "$res" "$app/Contents/MacOS"
 # Unmodified upstream release asset, verified before signing our copy.
@@ -66,7 +74,7 @@ for variant in Blueprint Chalkboard Microchip Glass Holographic Paper Retro Xray
 done
 ditto .cache/ghostty/zig-out/share/ghostty "$res/ghostty"
 ditto .cache/ghostty/zig-out/share/terminfo "$res/terminfo"
-ditto "target/$profile/workbench-app" "$app/Contents/MacOS/BASIC-R"
+ditto "$executable" "$app/Contents/MacOS/BASIC-R"
 # The bundled shell integration invokes $GHOSTTY_BIN_DIR/ghostty.
 ln -s BASIC-R "$app/Contents/MacOS/ghostty"
 # Check the staged bytes, even when a concurrent Cargo build changed the

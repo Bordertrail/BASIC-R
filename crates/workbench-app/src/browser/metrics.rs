@@ -136,6 +136,21 @@ impl Workbench {
                     break;
                 }
             }
+            if !expanded || !ready {
+                // A loaded model can wait indefinitely for its first displayed
+                // frame on an occluded window. Diagnose the timeout without
+                // forcing a draw or treating that wait as a latency sample.
+                crate::sheet::update_origin(&this, cx, |s, w, _| {
+                    eprintln!(
+                        "WBStartup incomplete rows={} loading={} frame_requested={tree} expanded={expanded} prompt={ready} visible={} active={} renders={}",
+                        s.browser.visible.len(),
+                        s.browser.loading,
+                        w.is_visible(),
+                        w.is_window_active(),
+                        RENDERS.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                });
+            }
             if expanded
                 && ready
                 && let Ok(count) = std::env::var("WB_IDLE_SHELLS")

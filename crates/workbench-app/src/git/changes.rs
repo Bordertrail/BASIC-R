@@ -3,12 +3,13 @@ mod reveal_probe;
 use super::*;
 use workbench_services::git::Change;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Row {
     Section(usize, usize, usize),
     Ignore(usize),
     File(usize, bool),
 }
+#[cfg(any(debug_assertions, test))]
 fn rows(changes: &[Change], checked: &std::collections::HashSet<(String, bool)>) -> Vec<Row> {
     let mut out = Vec::with_capacity(changes.len() + 4);
     for group in 0..3 {
@@ -40,35 +41,129 @@ fn rows(changes: &[Change], checked: &std::collections::HashSet<(String, bool)>)
     }
     out
 }
-impl Git {
-    // Match BASIC's intersection by path AND group. A write on one side
-    // must not silently turn the other group's selected action into "All".
-    pub(super) fn retain_checks(&mut self, changes: &[Change]) {
-        if self.checked.is_empty() {
-            return;
+pub(super) type Checks = std::collections::HashSet<(String, bool)>;
+
+// The three vectors stay in status order. A checkbox changes at most one
+// header and the optional Ignore row, never the file order itself.
+#[derive(Default, Clone)]
+pub(super) struct List {
+    groups: Arc<[Vec<usize>; 3]>,
+    checked: [usize; 3],
+    ignore: usize,
+    cursor: Option<usize>,
+}
+
+impl List {
+    pub(super) fn build(changes: &[Change], checks: &Checks) -> Self {
+        let mut groups: [Vec<usize>; 3] = Default::default();
+        let mut list = Self::default();
+        let checked = checks
+            .iter()
+            .map(|(p, s)| (p.as_str(), *s))
+            .collect::<std::collections::HashSet<_>>();
+        for (i, c) in changes.iter().enumerate() {
+            if c.conflict {
+                groups[0].push(i);
+                continue;
+            }
+            for (group, show) in [(1, c.unstaged()), (2, c.staged())] {
+                if show {
+                    groups[group].push(i);
+                    if !checked.is_empty() && checked.contains(&(c.path.as_str(), group == 2)) {
+                        list.check(group == 2, c.untracked, true);
+                    }
+                }
+            }
         }
+        list.groups = Arc::new(groups);
+        list
+    }
+    pub(super) fn check(&mut self, staged: bool, untracked: bool, add: bool) {
+        let adjust = |n: &mut usize| if add { *n += 1 } else { *n -= 1 };
+        adjust(&mut self.checked[1 + usize::from(staged)]);
+        if untracked {
+            adjust(&mut self.ignore);
+        }
+    }
+    fn headers(&self, group: usize) -> usize {
+        usize::from(!self.groups[group].is_empty()) + usize::from(group == 1 && self.ignore != 0)
+    }
+    fn files(&self) -> usize {
+        self.groups.iter().map(Vec::len).sum()
+    }
+    fn len(&self) -> usize {
+        self.files() + (0..3).map(|g| self.headers(g)).sum::<usize>()
+    }
+    fn row(&self, mut n: usize) -> Option<Row> {
+        for (g, entries) in self.groups.iter().enumerate() {
+            let headers = self.headers(g);
+            if n < headers {
+                return Some(if n == 0 {
+                    Row::Section(g, entries.len(), self.checked[g])
+                } else {
+                    Row::Ignore(self.ignore)
+                });
+            }
+            n -= headers;
+            if let Some(&i) = entries.get(n) {
+                return Some(Row::File(i, g == 2));
+            }
+            n -= entries.len();
+        }
+        None
+    }
+    // Keyboard navigation omits headings. Translate to a physical row only
+    // at the edge of the virtual list, including the dynamic Ignore action.
+    fn entry(&self, mut n: usize) -> Option<(usize, usize, bool)> {
+        let mut row = n;
+        for (g, entries) in self.groups.iter().enumerate() {
+            row += self.headers(g);
+            if let Some(&i) = entries.get(n) {
+                return Some((row, i, g == 2));
+            }
+            n -= entries.len();
+        }
+        None
+    }
+    fn position(&self, index: usize, staged: bool) -> Option<usize> {
+        let mut start = 0;
+        for (g, entries) in self.groups.iter().enumerate() {
+            if (g == 2) == staged
+                && let Ok(i) = entries.binary_search(&index)
+            {
+                return Some(start + i);
+            }
+            start += entries.len();
+        }
+        None
+    }
+    pub(super) fn select(&mut self, index: usize, staged: bool) {
+        self.cursor = self.position(index, staged);
+    }
+}
+
+pub(super) fn retained(mut checks: Arc<Checks>, changes: &[Change]) -> Arc<Checks> {
+    if !checks.is_empty() {
         let available: std::collections::HashMap<_, _> = changes
             .iter()
             .filter(|c| !c.conflict)
             .map(|c| (c.path.as_str(), c))
             .collect();
-        self.checked.retain(|(path, staged)| {
+        Arc::make_mut(&mut checks).retain(|(path, staged)| {
             available
                 .get(path.as_str())
                 .is_some_and(|c| if *staged { c.staged() } else { c.unstaged() })
         });
     }
+    checks
+}
 
-    // Section headings and the conditional Ignore button are real rows.
-    // Resolve against the updated list, not the old status or scroll offset.
+impl Git {
     pub(super) fn reveal_change(&self, index: usize, staged: bool) {
-        let Some(repo) = &self.repo else {
-            return;
-        };
-        let items = rows(&repo.status.changes, &self.checked);
-        if let Some(row) = items
-            .iter()
-            .position(|item| matches!(*item, Row::File(i,side) if i==index && side==staged))
+        if let Some((row, _, _)) = self
+            .list
+            .position(index, staged)
+            .and_then(|i| self.list.entry(i))
         {
             self.change_scroll
                 .scroll_to_item(row, ScrollStrategy::Nearest);
@@ -101,22 +196,9 @@ impl Workbench {
         if !self.git_list_focus.is_focused(w) || self.modal.is_some() || g.writing {
             return;
         }
-        let Some(repo) = g.repo.as_ref() else { return };
-        let changes = &repo.status.changes;
-        let entries = rows(changes, &g.checked)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(row, r)| match r {
-                Row::File(i, side) => Some((row, i, side)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let selected = entries.iter().position(|&(_, i, side)| {
-            g.selected
-                .as_ref()
-                .is_some_and(|(p, s)| *s == side && p == &changes[i].path)
-        });
-        let next = match navigate(e, entries.len(), selected) {
+        let entries = &g.list;
+        let selected = entries.cursor;
+        let next = match navigate(e, entries.files(), selected) {
             Some(Navigation::Select(i)) => i,
             Some(Navigation::Open) => {
                 self.git.split.detail = true;
@@ -125,14 +207,18 @@ impl Workbench {
                 return;
             }
             Some(Navigation::Toggle(n)) if !g.navigation_busy() => {
-                let (_, i, side) = entries[n];
+                let Some((_, i, side)) = entries.entry(n) else {
+                    return;
+                };
                 self.check_change(i, side, cx);
                 cx.stop_propagation();
                 return;
             }
             _ => return,
         };
-        let (row, i, side) = entries[next];
+        let Some((row, i, side)) = entries.entry(next) else {
+            return;
+        };
         g.change_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         cx.stop_propagation();
         if selected != Some(next) {
@@ -140,12 +226,8 @@ impl Workbench {
         }
         cx.notify();
     }
-    pub(super) fn change_list(
-        &self,
-        changes: &[Change],
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        let items = rows(changes, &self.git.checked);
+    pub(super) fn change_list(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let items = self.git.list.clone();
         let list = div()
             .id("change-list")
             .git_scroll_area(tr("改动文件"))
@@ -155,7 +237,7 @@ impl Workbench {
             .min_h_0()
             .overflow_hidden()
             .px(px(8.))
-            .when(items.is_empty(), |d| d.py(px(8.)))
+            .when(items.len() == 0, |d| d.py(px(8.)))
             .track_focus(&self.git_list_focus)
             .on_key_down(cx.listener(Self::change_key));
         let omitted = self
@@ -170,10 +252,10 @@ impl Workbench {
                     .child(tr("部分路径无法显示，可用储藏一起保留这些改动。")),
             )
         });
-        if items.is_empty() && omitted {
+        if items.len() == 0 && omitted {
             return list;
         }
-        if items.is_empty() {
+        if items.len() == 0 {
             return list.child(
                 div()
                     .text_color(theme::foreground(DIM))
@@ -198,7 +280,7 @@ impl Workbench {
                                 .items_center()
                                 .h(px(height))
                                 .pb(px(1.));
-                            Some(match items[row] {
+                            Some(match items.row(row)? {
                                 Row::Section(group, count, selected) => {
                                     let staged = group == 2;
                                     base.child(div().text_color(theme::foreground(DIM)).child(
@@ -218,12 +300,12 @@ impl Workbench {
                                                 .aria_disabled(busy)
                                                 .when(busy, |b| b.opacity(0.45))
                                                 .when(!busy, |b| {
-                                                    let checked = g.checked.clone();
+                                                    let revision = g.checked_revision;
                                                     b.cursor_pointer().on_git_press(
                                                         g,
                                                         cx,
                                                         move |s, w, cx| {
-                                                            if s.git.checked == checked {
+                                                            if s.git.checked_revision == revision {
                                                                 s.act(
                                                                     Op::GitAction(Action::Batch(
                                                                         staged,
@@ -249,12 +331,12 @@ impl Workbench {
                                         .aria_disabled(busy)
                                         .when(busy, |b| b.opacity(0.45))
                                         .when(!busy, |b| {
-                                            let checked = g.checked.clone();
+                                            let revision = g.checked_revision;
                                             b.cursor_pointer().on_git_press(
                                                 g,
                                                 cx,
                                                 move |s, w, cx| {
-                                                    if s.git.checked == checked {
+                                                    if s.git.checked_revision == revision {
                                                         s.act(
                                                             Op::GitAction(Action::Ignore(true)),
                                                             w,
@@ -438,5 +520,31 @@ mod tests {
             ]
         ));
         assert!(rows(&[], &checked).is_empty());
+        let mut list = super::List::build(&data, &checked);
+        let mut checks = checked;
+        for toggle in [true, false, true] {
+            let reference = rows(&data, &checks);
+            assert_eq!(list.len(), reference.len());
+            let mut file = 0;
+            for (row, expected) in reference.into_iter().enumerate() {
+                assert_eq!(list.row(row), Some(expected));
+                if let Row::File(i, side) = expected {
+                    assert_eq!(list.entry(file), Some((row, i, side)));
+                    assert_eq!(list.position(i, side), Some(file));
+                    file += 1;
+                }
+            }
+            assert_eq!(file, list.files());
+            assert_eq!(list.entry(file), None);
+            assert_eq!(list.row(list.len()), None);
+            let previous = list.groups.clone();
+            list.check(false, true, !toggle);
+            if toggle {
+                checks.remove(&("new".into(), false));
+            } else {
+                checks.insert(("new".into(), false));
+            }
+            assert!(std::sync::Arc::ptr_eq(&previous, &list.groups));
+        }
     }
 }

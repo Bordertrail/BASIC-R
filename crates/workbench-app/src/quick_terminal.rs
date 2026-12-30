@@ -24,7 +24,17 @@ pub(super) fn hidden(h: &WindowHandle<Workbench>, cx: &App) -> bool {
             .is_some_and(|q| q.window_id() == h.window_id())
 }
 
+static ACTIONS: std::sync::OnceLock<async_channel::Sender<()>> = std::sync::OnceLock::new();
+
+pub(crate) extern "C" fn wake() {
+    if let Some(tx) = ACTIONS.get() {
+        let _ = tx.try_send(());
+    }
+}
 pub(super) fn install(engine: Engine, directory: PathBuf, cx: &mut App) {
+    let (tx, rx) = async_channel::bounded(1);
+    let _ = ACTIONS.set(tx);
+    titles::set_action_wakeup(wake);
     cx.set_global(QuickWindow::default());
     if !titles::watch_reload() {
         log::error!("无法订阅 SIGUSR2 配置重载信号");
@@ -55,15 +65,22 @@ pub(super) fn install(engine: Engine, directory: PathBuf, cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut pending_reload = false;
         loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(60))
-                .await;
+            // Native commands, reload and system quit wake immediately.
+            // Appearance and update state still have a periodic fallback.
+            let delay = if pending_reload { 60 } else { 300 };
+            wait_for_activity(
+                &rx,
+                cx.background_executor().timer(Duration::from_millis(delay)),
+            )
+            .await;
             let Some(engine) = listener.upgrade() else {
                 break;
             };
-            cx.update(|cx| fonts::sync_appearance(&engine, cx));
-            cx.update(menu::sync_keys);
-            cx.update(updates::poll);
+            cx.update(|cx| {
+                fonts::sync_appearance(&engine, cx);
+                menu::sync_keys(cx);
+                updates::poll(cx);
+            });
             pending_reload |= titles::take_reload();
             if pending_reload {
                 pending_reload = cx.update(|cx| !fonts::reload_requested(&engine, cx));

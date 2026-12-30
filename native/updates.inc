@@ -31,6 +31,7 @@ typedef void (^WBUpdateReply)(NSInteger);
     self.detail=self.size=self.date=self.link=nil;
     self.expected=self.received=0;
     self.progress=-1;
+    wbWakeActions();
 }
 - (void)showUpdatePermissionRequest:(SPUUpdatePermissionRequest *)request reply:(void (^)(SUUpdatePermissionResponse *))reply {
     if(self.fallback){[self.standard showUpdatePermissionRequest:request reply:reply];return;}
@@ -264,6 +265,7 @@ static NSPoint wbUpdateAnchor;
     wbUpdateAnchor=NSMakePoint(NSMidX(rect),self.bar?0:NSHeight(self.window.contentView.bounds)-NSMidY(rect));
     wbUpdateParent=self.window.windowNumber;
     wbUpdateClicked=self.epoch;
+    wbWakeActions();
 }
 @end
 NSInteger wb_update_clicked(uint64_t epoch,float *point){

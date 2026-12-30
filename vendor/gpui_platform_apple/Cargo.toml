@@ -27,6 +27,7 @@ repository = "https://github.com/zed-industries/gpui"
 resolver = "2"
 
 [features]
+workbench-metrics = ["objc2-metal/objc2-io-surface", "dep:objc2-io-surface"]
 bench-support = ["gpui/bench-support"]
 default = []
 font-kit = [
@@ -37,6 +38,12 @@ font-kit = [
 ]
 runtime_shaders = []
 test-support = ["gpui/test-support"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-io-surface]
+version = "0.3.2"
+default-features = false
+features = ["IOSurfaceTypes"]
+optional = true
 
 [lib]
 name = "gpui_platform_apple"

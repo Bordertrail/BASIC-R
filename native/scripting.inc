@@ -108,6 +108,7 @@ static void wbScriptDirectory(void *out,const uint8_t *data,size_t n){
     WBTerminal *v=self.live;
     if(!v || ![value isKindOfClass:NSString.class])return;
     v.responseTab=NO;v.titleResponse=value;self.overrideTitle=value;
+    wbWakeWindow(v.window);
 }
 -(NSString *)workingDirectory{
     NSMutableString *path=[NSMutableString string];
@@ -185,6 +186,7 @@ static void wbActivateScriptWindow(NSWindow *window,NSScriptCommand *cmd,BOOL ac
     WBScriptTerminal *t=self.focusedTerminal;
     if(!t || ![value isKindOfClass:NSString.class])return;
     t.view.responseTab=YES;t.view.titleResponse=value;t.overrideTab=value;
+    wbWakeWindow(t.view.window);
 }
 -(NSInteger)index{
     NSUInteger idx=[wbGroup(self.window) indexOfObjectIdenticalTo:self];

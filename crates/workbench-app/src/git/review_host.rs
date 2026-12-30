@@ -107,6 +107,9 @@ impl Host {
             .as_ref()
             .is_some_and(|p| Some(p.handle) == w.window_handle().downcast::<ReviewWindow>())
     }
+    pub(super) fn open(&self) -> bool {
+        self.current.is_some()
+    }
     pub(crate) fn input(&self) -> Option<&Pane> {
         self.current.as_ref()?.input.as_ref()
     }

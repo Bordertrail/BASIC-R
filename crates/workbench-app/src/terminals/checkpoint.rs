@@ -18,12 +18,16 @@ fn shell(path: &Path) -> bool {
         Some("sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "tcsh" | "csh" | "nu")
     )
 }
-pub(super) fn observe(deck: &Deck, cli: &Path, fallback: &Path) -> Job {
+pub(super) fn observe(deck: &Deck, cli: &Path, fallback: &Path, known: Option<[u64; 3]>) -> Job {
     let mut all_shell = true;
     for p in deck.checkpoint_order() {
         if let Some(identity) = p.observed_process(cli) {
-            let footer = p.session_footer();
             let directory = p.restore_directory().unwrap_or_else(|| fallback.to_owned());
+            let footer = if known == Some(identity) && directory == fallback {
+                None
+            } else {
+                p.session_footer()
+            };
             if p.observed_process(cli) == Some(identity) {
                 return Job::Codex {
                     identity,

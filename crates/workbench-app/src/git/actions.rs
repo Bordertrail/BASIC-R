@@ -18,9 +18,16 @@ impl Workbench {
         {
             let key = (change.path.clone(), side);
             let reveal = change.untracked && self.git.selected.as_ref() == Some(&key);
-            if !self.git.checked.remove(&key) {
-                self.git.checked.insert(key);
+            if (side && !change.staged()) || (!side && !change.unstaged()) {
+                return;
             }
+            let checked = Arc::make_mut(&mut self.git.checked);
+            let adding = !checked.remove(&key);
+            if adding {
+                checked.insert(key);
+            }
+            self.git.list.check(side, change.untracked, adding);
+            self.git.checked_revision += 1;
             if reveal {
                 self.git.reveal_change(i, side);
             }
@@ -157,14 +164,20 @@ impl Workbench {
         let changes = &repo.status.changes;
         match action {
             Action::Batch(staged) => {
-                let mut items = changes
+                let selected = self
+                    .git
+                    .checked
                     .iter()
-                    .filter(|c| !c.conflict && if staged { c.staged() } else { c.unstaged() })
+                    .filter_map(|(p, side)| (*side == staged).then_some(p.as_str()))
+                    .collect::<std::collections::HashSet<_>>();
+                let items: Arc<[Change]> = changes
+                    .iter()
+                    .filter(|c| !c.conflict && (if staged { c.staged() } else { c.unstaged() }))
+                    .filter(|c| selected.is_empty() || selected.contains(c.path.as_str()))
                     .cloned()
-                    .collect::<Vec<Change>>();
-                let checked = |c: &Change| self.git.checked.contains(&(c.path.clone(), staged));
-                if items.iter().any(checked) {
-                    items.retain(checked);
+                    .collect();
+                if items.is_empty() {
+                    return;
                 }
                 if !staged && self.save_before_git(AfterSave::Stage(items.clone()), w, cx) {
                     return;
@@ -172,18 +185,24 @@ impl Workbench {
                 self.git_mutation(cx, move || repo.batch_stage(&items, staged));
             }
             Action::Ignore(multiple) => {
-                let items = changes
+                let selected = self
+                    .git
+                    .checked
+                    .iter()
+                    .filter_map(|(p, side)| (multiple && !side).then_some(p.as_str()))
+                    .collect::<std::collections::HashSet<_>>();
+                let items: Arc<[Change]> = changes
                     .iter()
                     .filter(|c| {
                         c.untracked
                             && if multiple {
-                                self.git.checked.contains(&(c.path.clone(), false))
+                                selected.contains(c.path.as_str())
                             } else {
                                 self.git.preview.as_ref().is_some_and(|p| p.change == **c)
                             }
                     })
                     .cloned()
-                    .collect::<Vec<_>>();
+                    .collect();
                 if !items.is_empty() {
                     if self.save_before_git(AfterSave::Ignore(items.clone()), w, cx) {
                         return;

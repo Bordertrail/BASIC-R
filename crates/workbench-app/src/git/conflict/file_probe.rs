@@ -96,7 +96,9 @@ impl ConflictSheet {
                     "cmd-f"
                 }
                 5 if visible => "escape",
-                6 if !visible && focused => {
+                // AppKit hides the bar before GPUI has repainted the action
+                // tree. Inspect the new frame, as for the menu path above.
+                6 if !visible && focused && !sheet.is_action_available(&menu::HideFind, cx) => {
                     eprintln!(
                         "Merge find hidden=true escape=true focused=true draft=true sources=true"
                     );

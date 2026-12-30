@@ -151,7 +151,7 @@ uint32_t wb_fixture_syntax_color(void *ptr,size_t role,bool diff){
 void wb_highlight(void *ptr,const size_t *ranges,size_t count) {
     WBSourceView *text=wb_source(ptr);
     NSLayoutManager *layout=text.layoutManager;
-    if(text.hasMarkedText) return;
+    if(text.hasMarkedText || (!count && !text.syntaxSpans.length && !text.painted.length)) return;
     NSUInteger length=text.string.length;
     [layout removeTemporaryAttribute:NSForegroundColorAttributeName forCharacterRange:NSMakeRange(0,length)];
     text.painted=NSMakeRange(0,0);

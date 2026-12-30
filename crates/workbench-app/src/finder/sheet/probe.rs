@@ -117,8 +117,12 @@ impl Workbench {
         };
         let f = &self.finder;
         if let Some(h) = f.sheet {
-            let _ = h.update(cx, |_, child, _| {
-                if !child.is_window_active() {
+            let _ = h.update(cx, |_, child, cx| {
+                // A sheet can remain key while the display is asleep. Let
+                // the test render the real result rows before hit testing.
+                if titles::fixture_window_occluded(child) {
+                    crate::request_fixture_frame(child, cx);
+                } else if !child.is_window_active() {
                     child.refresh();
                     titles::refresh_fixture_window(child);
                 }

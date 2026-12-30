@@ -690,6 +690,7 @@ struct MacWindowState {
     // `None` until a callback is registered, so notifications during
     // construction are not queued for delivery to a callback registered later.
     last_visibility: Option<WindowVisibility>,
+    occlusion_epoch: u64,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
     display_changed_callback: Option<Box<dyn FnMut()>>,
@@ -1243,6 +1244,7 @@ impl MacWindow {
                     activate_callback: None,
                     visibility_callback: None,
                     last_visibility: None,
+                    occlusion_epoch: 0,
                     resize_callback: None,
                     moved_callback: None,
                     display_changed_callback: None,
@@ -2219,8 +2221,13 @@ impl PlatformWindow for MacWindow {
 
     fn on_visibility_change(&self, callback: Box<dyn FnMut(WindowVisibility)>) {
         let mut state = self.0.lock();
-        state.last_visibility = Some(visibility(&state));
+        let current = visibility(&state);
+        state.last_visibility = Some(current);
         state.visibility_callback = Some(callback);
+        // A window can be created hidden and receive no initial notification.
+        if current == WindowVisibility::Hidden {
+            schedule_drawable_trim(&self.0, &state);
+        }
     }
 
     fn on_hover_status_change(&self, _: Box<dyn FnMut(bool)>) {}
@@ -2679,6 +2686,10 @@ impl PlatformWindow for MacWindow {
     fn render_to_image(&self, scene: &gpui::Scene) -> Result<RgbaImage> {
         let mut this = self.0.lock();
         this.renderer.render_to_image(scene)
+    }
+
+    fn render_thumbnail(&self, scene: &gpui::Scene, max_width: u32) -> Result<(RgbaImage, [u32; 2])> {
+        self.0.lock().renderer.render_thumbnail(scene, max_width)
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
@@ -3440,14 +3451,53 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
         .detach();
 }
 
+// BASIC-R: debounce complete occlusion, not key status. The weak timer
+// cannot prolong an editor, a terminal transfer or a dismissed sheet.
+fn schedule_drawable_trim(window: &Rc<Mutex<MacWindowState>>, state: &MacWindowState) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("WB_SCREENSHOTS").is_some() {
+        return;
+    }
+    let weak = Rc::downgrade(window);
+    let epoch = state.occlusion_epoch;
+    let timer = state.background_executor.timer(Duration::from_secs(3));
+    state.foreground_executor.spawn(async move {
+        timer.await;
+        let Some(window) = weak.upgrade() else { return };
+        let mut state = window.lock();
+        if !state.accepts_callbacks() || state.occlusion_epoch != epoch
+            || visibility(&state) == WindowVisibility::Visible
+        {
+            return;
+        }
+        state.renderer.park_drawables();
+        #[cfg(feature = "workbench-metrics")]
+        trace_visibility(&state, "trim");
+    }).detach();
+}
+
+#[cfg(feature = "workbench-metrics")]
+fn trace_visibility(state: &MacWindowState, reason: &str) {
+    if renderer::metrics_enabled() {
+        let window = state.native_window();
+        state.renderer.trace_visibility(window.windowNumber(), reason,
+            window.isKeyWindow(), window.isMiniaturized());
+    }
+}
+
 extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
+    if !lock.accepts_callbacks() { return; }
+    lock.occlusion_epoch = lock.occlusion_epoch.wrapping_add(1);
     if lock
         .native_window()
         .occlusionState()
         .contains(NSWindowOcclusionState::Visible)
     {
+        let restored = lock.renderer.restore_drawables();
+        #[cfg(feature = "workbench-metrics")]
+        trace_visibility(&lock, "visible");
         if let FrameSource::View(frames) = &lock.frame_source {
             let frames = frames.clone();
             let native_view = lock.native_view.cast::<NSView>();
@@ -3456,10 +3506,38 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
             rebuild_view_display_link(&frames, native_view);
             lock = window_state.lock();
         }
+        if !lock.accepts_callbacks() { return; }
         lock.move_traffic_light();
         lock.start_display_link();
+        // A static window may have no pending frame. Ask GPUI for a full
+        // present at the restored backing size without re-entering AppKit.
+        if restored {
+            let weak = Rc::downgrade(&window_state);
+            lock.foreground_executor.spawn(async move {
+                let Some(window) = weak.upgrade() else { return };
+                let mut state = window.lock();
+                if !state.accepts_callbacks() || visibility(&state) != WindowVisibility::Visible {
+                    return;
+                }
+                let Some(mut callback) = state.request_frame_callback.take() else { return };
+                drop(state);
+                callback(RequestFrameOptions {
+                    require_presentation: true,
+                    force_render: true,
+                    signal_source: FrameRequestSource::NativeCallback,
+                    ..Default::default()
+                });
+                let mut state = window.lock();
+                if state.accepts_callbacks() {
+                    state.request_frame_callback = Some(callback);
+                }
+            }).detach();
+        }
     } else {
         lock.stop_display_link();
+        #[cfg(feature = "workbench-metrics")]
+        trace_visibility(&lock, "occluded");
+        schedule_drawable_trim(&window_state, &lock);
     }
     drop(lock);
     // The only visibility source: AppKit posts this for covering, minimizing,

@@ -7,7 +7,7 @@ mod log_probe;
 mod services;
 use super::*;
 pub(crate) use services::Control;
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 use workbench_services::{
     configuration::{Commands, Task as Build, task_key},
     modules::{Artifacts, Suggestions},
@@ -106,8 +106,8 @@ pub(super) struct Tools {
     history_visible: bool,
     selection_revision: u64,
     context_status: Option<bool>,
-    log: Log,
-    pub shown: Log,
+    log: Arc<Log>,
+    pub shown: Arc<Log>,
     loaded: bool,
 }
 impl Tools {
@@ -130,7 +130,7 @@ impl Tools {
     }
     pub fn new(view: Pane) -> Self {
         view.view.reserve_action::<Escape>();
-        view.task_output("", &[]);
+        view.initial_task_output();
         Self {
             config: None,
             config_error: None,
@@ -163,8 +163,8 @@ impl Tools {
             history_visible: false,
             selection_revision: 0,
             context_status: None,
-            log: Log::default(),
-            shown: Log::default(),
+            log: Default::default(),
+            shown: Default::default(),
             loaded: false,
         }
     }
@@ -239,25 +239,43 @@ impl Tools {
     }
     fn show_selected_output(&mut self) {
         if self.selected_active().is_some() || self.selected_completion().is_some() {
-            if self.shown != self.log {
+            if !Arc::ptr_eq(&self.shown, &self.log) {
                 self.show(self.log.clone());
             }
         } else {
-            self.show(Log::default());
+            self.show(Default::default());
         }
     }
 
-    fn show(&mut self, log: Log) {
+    fn show(&mut self, log: Arc<Log>) -> bool {
         if self.shown == log {
-            return;
+            self.shown = log;
+            return false;
         }
-        let pairs = log
-            .links
+        // Keep complete, unchanged lines in NSTextStorage. A partially
+        // emitted escape or path can still change the last line's links.
+        let (prefix, length) = self.shown.complete_lines();
+        let mut keep = 0;
+        let mut offset = 0;
+        let mut bytes = 0;
+        if !prefix.is_empty() && log.text.starts_with(prefix) {
+            let first = log.links.partition_point(|loc| loc.range.start < length);
+            let old = self
+                .shown
+                .links
+                .partition_point(|loc| loc.range.start < length);
+            if log.links[..first] == self.shown.links[..old] {
+                (keep, offset, bytes) = (first, length, prefix.len());
+            }
+        }
+        let pairs = log.links[keep..]
             .iter()
-            .map(|v| [v.range.start, v.range.len()])
+            .map(|v| [v.range.start - offset, v.range.len()])
             .collect::<Vec<_>>();
-        self.view.task_output(&log.text, &pairs);
+        self.view
+            .update_task_output(offset, keep, &log.text[bytes..], &pairs);
         self.shown = log;
+        true
     }
     fn result(&self) -> Option<&Record> {
         match self.archive {
@@ -520,11 +538,14 @@ impl Workbench {
         let Some(active) = &t.active else { return };
         let done = active.run.finished();
         if let Some(log) = active.run.output() {
-            t.log = log;
+            t.log = Arc::new(log);
             // Continue collecting a background run for history without
             // writing its next batch into a different task's text view.
-            if t.selected_active().is_some() {
-                t.show(t.log.clone());
+            if t.visible
+                && t.tasks_visible
+                && t.selected_active().is_some()
+                && t.show(t.log.clone())
+            {
                 cx.notify();
             }
         }
@@ -601,13 +622,13 @@ impl Workbench {
             }
             Select(i) if i < t.commands.tasks.len() => {
                 t.tasks_visible = true;
-                t.sync_visibility();
                 if t.selected != i {
                     t.selected = i;
                     t.error = None;
                     t.context_status = None;
                     t.clear_archive();
                 }
+                t.sync_visibility();
                 let focus = t.view.view.focus_handle(cx);
                 self.focus_page_target(focus, w, cx);
             }
@@ -619,8 +640,8 @@ impl Workbench {
                 t.completed = None;
                 t.context_status = None;
                 t.archive = None;
-                t.log = Log::default();
-                t.show(Log::default());
+                t.log = Default::default();
+                t.show(t.log.clone());
                 let result = match self.mode {
                     Mode::Interactive => Execution::start(&self.session.root, &task),
                     Mode::EditTest => Execution::isolated(&self.session.root, &task),

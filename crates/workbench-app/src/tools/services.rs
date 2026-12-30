@@ -35,13 +35,22 @@ pub(super) struct Service {
     occupied: bool,
     probe_error: Option<String>,
     probe: Option<PortCheck>,
-    next_check: Option<Instant>,
+    last_check: Option<Instant>,
     seconds: u64,
     error: Option<String>,
     replace: bool,
     replacement_stale: bool,
 }
 impl Service {
+    // Keep checking startup and recovery promptly. Once healthy, an inactive
+    // tools page only needs a periodic check. Recompute on each poll so opening
+    // the page never waits for the background interval to expire.
+    fn check_due(&self, visible: bool, now: Instant) -> bool {
+        let interval = Duration::from_secs(if visible || !self.ready { 1 } else { 10 });
+        self.last_check
+            .is_none_or(|last| now.saturating_duration_since(last) >= interval)
+    }
+
     fn timer(&self) -> String {
         let minutes = self.seconds / 60;
         let seconds = self.seconds % 60;
@@ -163,7 +172,7 @@ impl Tools {
                 service.ready = false;
                 service.occupied = false;
                 service.probe_error = None;
-                service.next_check = None;
+                service.last_check = None;
                 service.error = None;
                 if let Some((_, restart)) = &mut service.stopping {
                     *restart = false;
@@ -198,6 +207,9 @@ impl Tools {
             .count()
     }
     pub(crate) fn sync_visibility(&mut self) {
+        if self.visible && self.tasks_visible && self.archive.is_none() {
+            self.show_selected_output();
+        }
         self.tree
             .show(self.visible && !self.tasks_visible, self.role);
     }
@@ -517,8 +529,9 @@ impl Workbench {
                     Some(Err(tr("无法检查端口。").into()))
                 }
             }) {
+                let before = (s.ready, s.occupied, s.probe_error.clone());
                 let approved = s.probe.take().is_some_and(|p| p.replace);
-                s.next_check = Some(Instant::now() + Duration::from_secs(1));
+                s.last_check = Some(Instant::now());
                 s.probe_error = None;
                 match result {
                     Err(error) => {
@@ -542,7 +555,9 @@ impl Workbench {
                         continue;
                     }
                 }
-                cx.notify();
+                if s.started.is_none() || before != (s.ready, s.occupied, s.probe_error.clone()) {
+                    cx.notify();
+                }
             }
             let Some(start) = s.started else { continue };
             if s.seconds != start.elapsed().as_secs() {
@@ -559,7 +574,7 @@ impl Workbench {
                 }
             } else if w.is_window_active()
                 && s.probe.is_none()
-                && s.next_check.is_none_or(|time| Instant::now() >= time)
+                && s.check_due(self.tools.visible, Instant::now())
                 && let Some(url) = self.tools.url(i).map(String::from)
             {
                 self.tools.services[i].check(url, false, cx)
@@ -1450,5 +1465,25 @@ while true; do /bin/sleep 1; done
             );
             w.remove_window();
         }
+    }
+}
+
+#[cfg(test)]
+mod port_schedule_tests {
+    use super::{Duration, Instant, Service};
+    #[test]
+    fn hidden_ready_service_resumes_normal_checks_when_revealed_or_unhealthy() {
+        let now = Instant::now();
+        let mut service = Service::default();
+        assert!(service.check_due(false, now));
+        service.last_check = Some(now);
+        assert!(!service.check_due(false, now));
+        assert!(service.check_due(false, now + Duration::from_secs(1)));
+        service.ready = true;
+        assert!(!service.check_due(false, now + Duration::from_secs(9)));
+        assert!(service.check_due(true, now + Duration::from_secs(1)));
+        assert!(service.check_due(false, now + Duration::from_secs(10)));
+        service.ready = false;
+        assert!(service.check_due(false, now + Duration::from_secs(2)));
     }
 }

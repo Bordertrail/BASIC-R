@@ -71,6 +71,7 @@ for marker in (b"WB_NOTICE_SETTINGS_TEST", b"Notice badge_policy=", b"Intents pe
                b"WB_VIEWER_TEST", b"wb_fixture_picture_wheel", b"Picture zoom wide=", b"Viewer CSV source=", b"WB_PATH_TREE_TEST", b"Path tree ", b"WB_FILES_ROUTING", b"Find routed_preview=", b"WB_POSITION_TEST", b"Position interrupt ready", b"Position timeout case=",
                b"WB_PINYIN_TABLE", b"Window find source=", b"Git ref_repeat=", b"Git change_repeat=", b"Git preview_toggle=",
                b"WB_CAPTURE_TERMINAL_FRAMES", b"Terminal background %s valid=",
+               b"WB_GPU_METRICS", b"WB_DRAWABLE_LIMIT", b"WB_KEEP_DRAWABLES", b"WB_CONTROL_METRICS",
                b"wb_fixture_window_occluded", b"Project actions ", b"Source history event boundary",
                b"Git overview focused=",
                b"Window find native_next=", b"wb_fixture_source_mark", b"Window find preview_previous=",

@@ -143,6 +143,7 @@ fn execute_with<T: Send + 'static>(
     let stderr = child.stderr.take().unwrap();
     let errors = std::thread::spawn(move || read(stderr, LIMIT));
     let stdout = child.stdout.take().unwrap();
+    let mut stopped_page = false;
     let (data, status) = if let Some(token) = cancel {
         // A finished pipe usually indicates the child is exiting. Wake up
         // promptly instead of adding an 8 ms poll to every short Git read.
@@ -167,6 +168,12 @@ fn execute_with<T: Send + 'static>(
             }
             if let Some(status) = child.try_wait()? {
                 break status;
+            }
+            if token.page_ready() {
+                // Never signal a reaped process. Only paged history readers
+                // can request this, after validating the last required row.
+                stopped_page = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } == 0;
+                break child.wait()?;
             }
             if drained {
                 std::thread::sleep(delay);
@@ -195,15 +202,21 @@ fn execute_with<T: Send + 'static>(
     }
     let collected = data?;
     let out = raw(&collected);
-    if !status.code().is_some_and(|code| accepted.contains(&code)) {
-        use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::ExitStatusExt;
+    // A real Git error (including a non-zero exit after writing matching
+    // records) is not completion. Cancellation above always takes priority.
+    let ended_page = cancel.is_some_and(file::ReadToken::page_ready)
+        && err.is_empty()
+        && (status.signal() == Some(libc::SIGPIPE)
+            || (stopped_page && status.signal() == Some(libc::SIGKILL)));
+    if !ended_page && !status.code().is_some_and(|code| accepted.contains(&code)) {
         let code = status.code().or_else(|| status.signal()).unwrap_or(-1);
         return Err(failed_command(code, &err, out));
     }
     if out.len() > LIMIT {
         return Err(Error::other("Git 返回内容超过 32 MiB，已停止处理"));
     }
-    Ok((collected, status.code().expect("accepted Git exit status")))
+    Ok((collected, status.code().unwrap_or(0)))
 }
 fn failed_command(code: i32, stderr: &[u8], stdout: &[u8]) -> Error {
     for buffer in [stderr, &stdout[..stdout.len().min(12_000)]] {

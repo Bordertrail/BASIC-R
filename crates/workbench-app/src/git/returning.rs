@@ -46,6 +46,8 @@ impl Workbench {
         self.git.error = None;
         self.git.notice = None;
         self.git.writing = true;
+        let checks = self.git.checked.clone();
+        let listing = self.git.page == Page::Changes;
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let result = cx
@@ -54,15 +56,26 @@ impl Workbench {
                     repo.switch(&review, prep)?;
                     let current = Repository::open(&repo.root)?
                         .ok_or_else(|| std::io::Error::other("无法重新打开仓库"))?;
-                    if current.root != repo.root || current.status.branch == review.status.branch {
-                        return Ok::<_, std::io::Error>((current, vec![]));
-                    }
-                    let ids = store
-                        .map(|db| db.restored_stashes(&repo.root))
-                        .transpose()?
-                        .unwrap_or_default();
-                    let entries = current.returning(&ids)?;
-                    Ok((current, entries))
+                    let entries = if current.root == repo.root
+                        && current.status.branch != review.status.branch
+                    {
+                        let ids = store
+                            .map(|db| db.restored_stashes(&repo.root))
+                            .transpose()?
+                            .unwrap_or_default();
+                        current.returning(&ids)?
+                    } else {
+                        vec![]
+                    };
+                    // A write blocks checkbox changes. Prepare the post-switch
+                    // review before handing its snapshot back to the UI.
+                    let checks = changes::retained(checks, &current.status.changes);
+                    let list = if listing && !entries.is_empty() {
+                        changes::List::build(&current.status.changes, &checks)
+                    } else {
+                        changes::List::default()
+                    };
+                    Ok::<_, std::io::Error>((current, entries, checks, list))
                 })
                 .await;
             crate::sheet::update_origin(&this, cx, |s, w, cx| {
@@ -73,9 +86,11 @@ impl Workbench {
                         s.reload_after_failure(e, cx);
                         s.git.board.selected = None;
                     }
-                    Ok((current, entries)) => {
+                    Ok((current, entries, checks, list)) => {
                         s.git.notice = Some(tr("完成").into());
-                        s.git.retain_checks(&current.status.changes);
+                        s.git.checked = checks;
+                        s.git.checked_revision += 1;
+                        s.git.list = list;
                         if entries.is_empty() || s.modal.is_some() {
                             s.refresh_git(cx);
                         } else {

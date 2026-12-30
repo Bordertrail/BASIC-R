@@ -15,12 +15,15 @@ pub fn leaving_document(w: &Window) {
 }
 unsafe extern "C" {
     fn wb_overview_start(ptr: *mut c_void) -> bool;
+    fn wb_overview_preparing(ptr: *mut c_void) -> bool;
     fn wb_overview_page(
         ptr: *mut c_void,
         name: *const c_char,
         rgba: *const u8,
         width: u32,
         height: u32,
+        original_width: u32,
+        original_height: u32,
         header: f64,
         layers: *const Layer,
         count: usize,
@@ -31,6 +34,9 @@ unsafe extern "C" {
 }
 pub fn start(w: &Window) -> bool {
     host(w).is_some_and(|p| unsafe { wb_overview_start(p) })
+}
+pub fn preparing(w: &Window) -> bool {
+    host(w).is_some_and(|p| unsafe { wb_overview_preparing(p) })
 }
 pub fn page(w: &Window, name: &str, active: bool, header: f32) -> bool {
     let (Some(host), Ok(name)) = (host(w), CString::new(name)) else {
@@ -44,13 +50,15 @@ pub fn page(w: &Window, name: &str, active: bool, header: f32) -> bool {
                 std::ptr::null(),
                 0,
                 0,
+                0,
+                0,
                 0.,
                 std::ptr::null(),
                 0,
             )
         };
     }
-    let Ok(image) = w.render_to_image() else {
+    let Ok((image, [width, height])) = w.render_thumbnail(1000) else {
         return false;
     };
     w.with_native_view_frames(|native| {
@@ -72,6 +80,8 @@ pub fn page(w: &Window, name: &str, active: bool, header: f32) -> bool {
                 image.as_ptr(),
                 image.width(),
                 image.height(),
+                width,
+                height,
                 header.into(),
                 layers.as_ptr(),
                 layers.len(),

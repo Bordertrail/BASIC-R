@@ -117,6 +117,9 @@ bool wb_test_shield(void *ptr){
     NSTextField *text=popover.contentViewController.view.subviews.firstObject;
     bool active=popover.shown && popover.behavior==NSPopoverBehaviorTransient &&
         [text isKindOfClass:NSTextField.class] && [text.stringValue containsString:@"BASIC-R"];
+    if(!active)fprintf(stderr,"Shield state shown=%d key=%d hidden=%d occluded=%d\n",
+        popover.shown,v.window.keyWindow,v.hiddenOrHasHiddenAncestor,
+        !(v.window.occlusionState&NSWindowOcclusionStateVisible));
     wbPlaceShield(v,false,true);
     bool inactive=!wbShield;
     fprintf(stderr,"Shield click=%d explanation=%d dismissed=%d\n",target,active,!popover.shown);

@@ -1,6 +1,10 @@
 // TextKit lays out glyph fragments, but the ruler numbers only logical lines.
 @interface WBLineRuler : NSRulerView
-@property(strong) NSData *offsets;
+@property(strong) NSMutableData *offsets;
+@property(nonatomic) NSUInteger indexedLength;
+@property(nonatomic) BOOL loading, thicknessDirty;
+- (void)observeStorage:(NSTextStorage *)storage;
+- (void)finishEdit;
 @property(nonatomic) NSUInteger caretLocation,caretIndex;
 @property(strong) NSFont *documentFace;
 - (NSDictionary *)style;
@@ -20,10 +24,61 @@
         if(content<end) [data appendBytes:&end length:sizeof(end)];
     }
     self.offsets=data;
+    _indexedLength=text.length;
     _caretLocation=NSNotFound;
     [self updateThickness];
 }
+- (void)observeStorage:(NSTextStorage *)storage {
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(edited:)
+        name:NSTextStorageDidProcessEditingNotification object:storage];
+}
+- (void)edited:(NSNotification *)note {
+    NSTextStorage *storage=note.object;
+    if(_loading || !(storage.editedMask & NSTextStorageEditedCharacters))return;
+    NSRange edit=storage.editedRange;
+    NSInteger delta=storage.changeInLength;
+    NSString *text=storage.string;
+    NSUInteger count=_offsets.length/sizeof(NSUInteger);
+    if(!count || edit.location==NSNotFound || (NSInteger)text.length-delta!=(NSInteger)_indexedLength ||
+       (NSInteger)edit.length<delta || NSMaxRange(edit)>text.length) {
+        _indexedLength=NSNotFound;
+        return;
+    }
+    // Include both neighbors. Inserting/deleting at either end of a CRLF
+    // can join two lines or split one even outside editedRange.
+    NSUInteger first=[self indexAt:edit.location];
+    if(first)first--;
+    NSUInteger last=MIN(count,[self indexAt:NSMaxRange(edit)-delta]+2);
+    const NSUInteger *old=_offsets.bytes;
+    NSUInteger end=old[first],content=0;
+    NSUInteger limit=last<count ? old[last]+delta : text.length;
+    NSMutableData *middle=[NSMutableData data];
+    while(end<limit) {
+        [text getLineStart:NULL end:&end contentsEnd:&content forRange:NSMakeRange(end,0)];
+        if(content<end && (last==count || end<limit)) [middle appendBytes:&end length:sizeof(end)];
+    }
+    if(end!=limit || (last<count && end!=0 && content==end)){
+        _indexedLength=NSNotFound;
+        return;
+    }
+    NSRange replaced=NSMakeRange((first+1)*sizeof(end),(last-first-1)*sizeof(end));
+    [_offsets replaceBytesInRange:replaced withBytes:middle.bytes length:middle.length];
+    if(delta!=0 && last<count){
+        NSUInteger *starts=_offsets.mutableBytes;
+        NSUInteger n=_offsets.length/sizeof(end);
+        for(NSUInteger i=n-(count-last);i<n;i++)starts[i]+=delta;
+    }
+    _indexedLength=text.length;
+    _caretLocation=NSNotFound;
+    if(replaced.length!=middle.length)_thicknessDirty=YES;
+}
+- (void)finishEdit {
+    if(_indexedLength!=((NSTextView *)self.clientView).string.length) [self rebuild];
+    else if(_thicknessDirty) [self updateThickness];
+    else self.needsDisplay=YES;
+}
 - (void)updateThickness {
+    _thicknessDirty=NO;
     NSUInteger count=self.offsets.length/sizeof(NSUInteger);
     NSUInteger width=MAX(2,([NSString stringWithFormat:@"%lu",(unsigned long)count].length));
     NSString *digits=[@"" stringByPaddingToLength:width withString:@"0" startingAtIndex:0];
@@ -34,7 +89,7 @@
     NSTextView *editor=(NSTextView *)self.clientView;
     NSFont *base=self.documentFace ?: editor.font;
     NSFont *font=[NSFont fontWithDescriptor:base.fontDescriptor size:MAX(8,base.pointSize-1)];
-    return @{NSFontAttributeName:font ?: base, NSForegroundColorAttributeName:[editor.textColor colorWithAlphaComponent:.72]};
+    return @{NSFontAttributeName:font ?: base, NSForegroundColorAttributeName:[(editor.textColor ?: NSColor.textColor) colorWithAlphaComponent:.72]};
 }
 - (NSUInteger)indexAt:(NSUInteger)position {
     NSUInteger left=0,right=self.offsets.length/sizeof(NSUInteger);

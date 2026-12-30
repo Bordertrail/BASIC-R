@@ -24,7 +24,7 @@ pub(super) enum Intent {
 #[derive(Default)]
 pub(super) struct Editor {
     pub dirty: bool,
-    composing: bool,
+    pub(super) composing: bool,
     pub caret: [usize; 2],
     pub saving: bool,
     pub(super) revision: u64,
@@ -80,7 +80,7 @@ impl Workbench {
             || self.browser.document.as_ref().is_some_and(|doc| {
                 doc.viewer.is_none()
                     && (self.source.composing()
-                        || self.source.text().is_none_or(|text| text != doc.text))
+                        || !self.source.matches_source(&doc.text, doc.utf16_len))
             })
     }
 
@@ -2421,6 +2421,12 @@ impl Workbench {
                 std::fs::write(self.session.root.join("跳转 验证.txt"), "一行\n😀中文\n").unwrap();
                 self.shells[self.active].view.focus_handle(cx).focus(w, cx);
                 w.refresh();
+                #[cfg(debug_assertions)]
+                if ghostty_host::titles::fixture_window_occluded(w) {
+                    // With a paused display link the newly selected page can
+                    // still be masked by the previous page's native views.
+                    crate::request_fixture_frame(w, cx);
+                }
                 true
             }
             877 => self.shells[self.active].probe(c"终端 `跳转 验证.txt:2:3`", c"unexpected", true),
@@ -2511,6 +2517,12 @@ impl Workbench {
                     eprintln!("Find session_isolated=true");
                 }
                 w.refresh();
+                #[cfg(debug_assertions)]
+                if ghostty_host::titles::fixture_window_occluded(w) {
+                    // The just-selected tab must be laid out before AppKit
+                    // can present a popover anchored to its terminal view.
+                    crate::request_fixture_frame(w, cx);
+                }
                 true
             }
             927 => {

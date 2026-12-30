@@ -15,8 +15,8 @@ pub(crate) struct Draft {
 }
 #[derive(PartialEq)]
 pub(super) enum AfterSave {
-    Stage(Vec<Change>),
-    Ignore(Vec<Change>),
+    Stage(Arc<[Change]>),
+    Ignore(Arc<[Change]>),
     Review(Arc<Preview>, Option<usize>),
     Resolve(Change),
 }

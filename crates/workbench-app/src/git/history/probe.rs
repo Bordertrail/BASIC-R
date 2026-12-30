@@ -403,8 +403,14 @@ impl Workbench {
                     && shot(c"board-upstream", w, cx)
             }
             32 => {
+                // The restored board can already show the previous snapshot
+                // while refresh_git is still loading. Wait for the same
+                // enabled state as a real user before opening the picker.
+                if self.git.loading || self.git.writing || self.git.board.reviewing {
+                    return false;
+                }
                 self.show_options(Pick::Remote, w, cx);
-                true
+                self.git.picker.is_some()
             }
             33 => {
                 if self.git.picker.is_none() {

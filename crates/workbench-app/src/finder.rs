@@ -6,15 +6,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use workbench_services::search::{FileIndex, Hit, Query, Results};
+use workbench_services::watch::Names;
 
 /// Use AppKit for plain help text. The absolute canvas has no hitbox
 /// and follows the GPUI control when its list scrolls or is clipped.
 pub(super) trait NativeHelp {
-    fn native_help(self, text: String) -> Self;
+    fn native_help(self, text: impl Into<SharedString>) -> Self;
 }
 
 impl NativeHelp for Stateful<Div> {
-    fn native_help(self, text: String) -> Self {
+    fn native_help(self, text: impl Into<SharedString>) -> Self {
+        let text = text.into();
         self.child(
             canvas(
                 |_, _, _| (),
@@ -72,7 +74,38 @@ fn resolve_hit(
 
 #[cfg(test)]
 mod selection_tests {
-    use super::{Hit, PathBuf, resolve_hit};
+    use super::{FilenameScan, Hit, PathBuf, resolve_hit};
+
+    #[test]
+    fn cancelled_filename_refresh_retains_both_batches_and_newer_events_survive_success() {
+        use std::sync::atomic::Ordering;
+        use workbench_services::watch::Changes;
+        let mut changes = Changes::default();
+        changes.record("src/一.rs".as_ref());
+        let mut pending = changes.take_names();
+        let scan = FilenameScan::start(&mut pending);
+        let stop = scan.stop.clone();
+        let running = scan.names.clone();
+        assert!(pending.is_empty());
+        changes.record("dist/二.js".as_ref());
+        pending.merge(changes.take_names());
+        assert!(!stop.load(Ordering::Relaxed));
+        scan.cancel(&mut pending);
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(running.paths().unwrap().len(), 1);
+        assert_eq!(pending.paths().unwrap().len(), 2);
+        let retry = FilenameScan::start(&mut pending);
+        changes.record("三.md".as_ref());
+        pending.merge(changes.take_names());
+        drop(retry);
+        assert_eq!(pending.paths().unwrap().len(), 1);
+        assert!(
+            pending
+                .paths()
+                .unwrap()
+                .contains(std::path::Path::new("三.md"))
+        );
+    }
     #[test]
     fn search_progress_retains_selection_until_results_or_user_supersede_it() {
         use workbench_services::tasks::Location;
@@ -102,10 +135,31 @@ mod selection_tests {
     }
 }
 
+// Separate in-flight names from events that arrive while scanning. An
+// ongoing build must not keep restarting a large directory walk at row 0.
+struct FilenameScan {
+    stop: Arc<AtomicBool>,
+    names: Arc<Names>,
+}
+impl FilenameScan {
+    fn start(pending: &mut Names) -> Self {
+        Self {
+            stop: Arc::default(),
+            names: Arc::new(std::mem::take(pending)),
+        }
+    }
+    fn cancel(self, pending: &mut Names) {
+        self.stop.store(true, Ordering::Relaxed);
+        pending.merge(Arc::unwrap_or_clone(self.names));
+    }
+}
+
 pub(super) struct Finder {
     index: Option<Arc<FileIndex>>,
-    scan: Option<Arc<AtomicBool>>,
+    scan: Option<FilenameScan>,
     refreshed: bool,
+    names: Names,
+    context_cache: workbench_services::search::ContextCache,
     pub input: Rc<Pane>,
     folder: Rc<Pane>,
     sheet: Option<WindowHandle<sheet::SearchSheet>>,
@@ -139,6 +193,8 @@ impl Finder {
             index: None,
             scan: None,
             refreshed: false,
+            names: Default::default(),
+            context_cache: Default::default(),
             input: input.into(),
             folder: folder.into(),
             sheet: None,
@@ -170,12 +226,12 @@ impl Finder {
     }
     fn stop_scan(&mut self) {
         if let Some(scan) = self.scan.take() {
-            scan.store(true, Ordering::Relaxed);
+            scan.cancel(&mut self.names);
         }
     }
     pub fn stop(&mut self) {
         self.stop_scan();
-        self.refreshed = false;
+        self.context_cache = Default::default();
         self.cancel.store(true, Ordering::Relaxed);
         self.context_id += 1;
         self.context = Default::default();
@@ -232,6 +288,10 @@ impl Workbench {
         }
         self.open_modal(Modal::Finder, w, cx);
         let f = &mut self.finder;
+        if !self.browser.tracks_names() {
+            f.names.rescan();
+            f.refreshed = false;
+        }
         f.query = Query {
             text: !seed.is_empty(),
             pattern: seed,
@@ -287,46 +347,76 @@ impl Workbench {
     }
     fn scan_filenames(&mut self, cx: &mut Context<Self>) {
         let root = self.session.root.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.finder.scan = Some(cancel.clone());
+        let scan = FilenameScan::start(&mut self.finder.names);
+        let cancel = scan.stop.clone();
+        let names = scan.names.clone();
+        self.finder.scan = Some(scan);
+        self.finder.refreshed = false;
+        let previous = self.finder.index.clone();
         cx.spawn(async move |this, cx| {
             let stop = cancel.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { FileIndex::build(&root, &stop) })
+                .spawn(async move {
+                    match previous {
+                        Some(previous) => previous.refresh(&root, &names, &stop),
+                        None => FileIndex::build(&root, &stop),
+                    }
+                })
                 .await;
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             let _ = this.update(cx, |s, cx| {
-                s.finder.scan = None;
                 if s.modal != Some(Modal::Finder) {
+                    s.finder.stop_scan();
                     return;
                 }
                 match result {
                     Ok(index) => {
+                        s.finder.scan = None;
                         s.finder.index = Some(Arc::new(index));
                         s.finder.refreshed = true;
+                        // Serve this snapshot now, then catch up any newer batch.
                         s.run_query(cx);
                     }
-                    Err(error) if s.finder.index.is_none() => {
+                    Err(error) => {
+                        s.finder.stop_scan();
                         s.finder.pending = false;
                         s.finder.error = Some(language::search_error(error));
                         cx.notify();
                     }
-                    Err(_) => {}
                 }
             });
         })
         .detach();
     }
 
-    pub(super) fn invalidate_search_index(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn invalidate_search_index(
+        &mut self,
+        names: workbench_services::watch::Names,
+        cx: &mut Context<Self>,
+    ) {
+        if names.is_empty() {
+            return;
+        }
         let f = &mut self.finder;
-        f.stop_scan();
         f.refreshed = false;
-        f.index = None;
-        if self.modal == Some(Modal::Finder) && !f.query.text {
+        let refresh_hit = f.query.text
+            && f.results.hits.get(f.selected).is_some_and(|hit| {
+                names
+                    .paths()
+                    .is_none_or(|paths| hit.path.ancestors().any(|dir| paths.contains(dir)))
+            });
+        f.names.merge(names);
+        if self.modal != Some(Modal::Finder) {
+            return;
+        }
+        if refresh_hit {
+            f.context_cache = Default::default();
+            let selected = f.selected;
+            self.preview_hit(selected, cx);
+        } else if !f.query.text && f.scan.is_none() {
             self.run_query(cx);
         }
     }
@@ -342,6 +432,7 @@ impl Workbench {
         f.preview_error = None;
         f.context_id += 1;
         f.context = Default::default();
+        f.context_cache = Default::default();
         f.selected = 0;
         let query = f.query.clone();
         let recent = if query.text {
@@ -352,10 +443,14 @@ impl Workbench {
         f.progress = Default::default();
         let progress = f.progress.clone();
         let needs_index = !query.text && (!query.pattern.trim().is_empty() || recent.is_empty());
-        let index = if needs_index { f.index.clone() } else { None };
+        let index = if needs_index && f.refreshed {
+            f.index.clone()
+        } else {
+            None
+        };
         if !needs_index {
             f.stop_scan();
-        } else if !f.refreshed && f.scan.is_none() {
+        } else if (!f.refreshed || !f.names.is_empty()) && f.scan.is_none() {
             self.scan_filenames(cx);
         }
         if needs_index && index.is_none() {
@@ -646,21 +741,25 @@ impl Workbench {
             cx.background_executor()
                 .timer(Duration::from_millis(60))
                 .await;
-            if !this
-                .update(cx, |s, _| s.finder.context_id == id)
-                .unwrap_or(false)
-            {
+            let Some(mut cache) = this
+                .update(cx, |s, _| {
+                    (s.finder.context_id == id).then(|| s.finder.context_cache.clone())
+                })
+                .ok()
+                .flatten()
+            else {
                 return;
-            }
-            let result = cx
+            };
+            let (result, cache) = cx
                 .background_executor()
-                .spawn(async move { hit.context(&root) })
+                .spawn(async move { (cache.preview(&root, &hit), cache) })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 if s.finder.context_id != id {
                     return;
                 }
                 s.finder.preview_pending = false;
+                s.finder.context_cache = cache;
                 match result {
                     Ok(lines) => s.finder.context = lines.into(),
                     Err(e) => s.finder.preview_error = Some(language::search_error(e)),

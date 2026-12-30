@@ -594,3 +594,46 @@ fn backend_errors_are_distinct_and_diagnostics_are_drained() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn same_file_preview_offsets_survive_unicode_and_refresh_on_replace() -> io::Result<()> {
+    let p = Project::new()?;
+    let path = "中文/条目.txt";
+    let mut cache = ContextCache::default();
+    let text = (0..150)
+        .map(|i| format!("第{i}行😀\u{2028}name={i}\r\n"))
+        .collect::<String>();
+    p.file(path, &text)?;
+    for regex in [false, true] {
+        let hits = p.query(
+            &Query {
+                regex,
+                ..literal("name")
+            },
+            &[],
+        )?;
+        assert!(hits.len() >= 100);
+        cache.preview(&p.root, &hits[0])?;
+        let saved = cache.0.clone().unwrap();
+        for hit in hits.iter().skip(20).take(100) {
+            let lines = cache.preview(&p.root, hit)?;
+            let old = hit.context(&p.root)?;
+            assert_eq!(lines.len(), old.len());
+            for (a, b) in lines.iter().zip(old) {
+                assert_eq!(
+                    (a.number, &a.text, &a.highlight),
+                    (b.number, &b.text, &b.highlight)
+                );
+            }
+            assert!(std::sync::Arc::ptr_eq(cache.0.as_ref().unwrap(), &saved));
+        }
+    }
+    let hit = p.find("name")?.remove(0);
+    let prior = cache.0.clone().unwrap();
+    p.file("other", text.replace("name", "gone"))?;
+    fs::rename(p.root.join("other"), p.root.join(path))?;
+    let result = cache.preview(&p.root, &hit)?;
+    assert!(result.iter().all(|line| line.highlight.is_empty()));
+    assert!(!std::sync::Arc::ptr_eq(cache.0.as_ref().unwrap(), &prior));
+    Ok(())
+}

@@ -254,11 +254,10 @@ impl Workbench {
             && let Some(i) = self.terminals.tabs.iter().position(|v| v.id == d.id)
         {
             let t = &self.terminals.tabs[i];
-            let title = self.shells[i]
-                .titles
-                .custom()
-                .map(str::to_owned)
-                .unwrap_or_else(|| label(t));
+            let (title, _) = self
+                .terminals
+                .labels
+                .title(t, self.shells[i].titles.custom());
             overlay = overlay.child(
                 div()
                     .absolute()
@@ -435,6 +434,7 @@ mod tests {
                 id,
                 directory: if id == 2 { "/demo/docs" } else { "/demo" }.into(),
                 codex: id != 2,
+                note: (id == 1).then(|| "跨项目重排后保留完整的备注👩🏽‍💻".into()),
                 session: (id != 2).then(|| format!("12345678-1234-4234-8234-12345678901{id}")),
             })
             .to_vec();
@@ -458,6 +458,7 @@ mod tests {
         for (v, i) in saved.terminals.iter().zip([1, 0, 2]) {
             assert_eq!(v.id, i);
             assert_eq!(v.session, original[i].session);
+            assert_eq!(v.note, original[i].note);
             assert_eq!(v.directory, original[i].directory);
         }
         assert_eq!(saved.terminals.len(), 3);

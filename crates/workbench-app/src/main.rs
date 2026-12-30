@@ -244,6 +244,7 @@ enum Modal {
     CloseTerminal(usize, Vec<WindowId>),
     UpdateLinks,
     FilePrompt(PathBuf, bool, file_menu::Action),
+    CodexNote(usize),
     FileBusy,
     Finder,
     Symbols,
@@ -273,6 +274,27 @@ enum Mode {
     RestoreWindows,
     Secondary,
 }
+// Coalesce native changes without extending the timeout on every event.
+async fn wait_for_activity(rx: &async_channel::Receiver<()>, mut timer: gpui::Task<()>) {
+    use std::{
+        future::poll_fn,
+        pin::{Pin, pin},
+        task::Poll,
+    };
+    let mut next = pin!(rx.recv());
+    let mut disconnected = false;
+    poll_fn(|cx| {
+        if !disconnected && let Poll::Ready(event) = next.as_mut().poll(cx) {
+            if event.is_ok() {
+                return Poll::Ready(());
+            }
+            disconnected = true;
+        }
+        Pin::new(&mut timer).poll(cx)
+    })
+    .await;
+}
+
 struct Workbench {
     transparency: Option<(u64, bool)>,
     engine: Engine,
@@ -287,6 +309,7 @@ struct Workbench {
     cli_probe_target: Option<ghostty_host::DraftTarget>,
     notice: String,
     source: Pane,
+    host_window: WindowHandle<Workbench>,
     web: Option<Pane>,
     search: Pane,
     file: usize,
@@ -424,12 +447,21 @@ impl Workbench {
         let source = pane(Kind::Source);
         source.project_editor();
         source.view.reserve_action::<SaveDocument>();
-        let web = (mode != Mode::Ordinary).then(|| pane(Kind::Preview));
+        let web = (smoke
+            && mode != Mode::Ordinary
+            && !projects::window_find_probe(mode)
+            && !matches!(mode, Mode::Files | Mode::RestoreFiles | Mode::EditTest))
+        .then(|| pane(Kind::Preview));
         let search = pane(Kind::Search);
         let filter = pane(Kind::Query);
         filter.set_query(tr("筛选文件"), Some(""));
         filter.tree_filter();
         filter.query_help(tr("筛选展开的文件树中的文件和文件夹"));
+        let mut pane = |kind| {
+            let control = engine.deferred_control(kind, &source, window, cx);
+            Self::reserve_pane(&control);
+            control
+        };
         let settings =
             appearance::Settings::new(pane(Kind::Query), [pane(Kind::Color), pane(Kind::Color)]);
         let round = git::Round::default();
@@ -467,6 +499,7 @@ impl Workbench {
             s.release_readonly(cx);
             s.close_git_pages(cx);
             s.close_symbols(cx);
+            s.cancel_preview();
             s.close_git_options(cx);
             s.quick.close_host(cx);
             s.save_before_release();
@@ -567,7 +600,35 @@ impl Workbench {
                 cx.defer(menu::refresh);
             });
         }
-        cx.observe_window_activation(window, |s, w, cx| {
+        if mode == Mode::Ordinary {
+            // A hidden quick terminal can receive update notifications
+            // between slow polls. Keep its accessory in sync immediately.
+            cx.observe_global_in::<updates::Session>(window, |_, w, cx| updates::accessory(w, cx))
+                .detach();
+        }
+        // The isolated Release metrics window uses Files for its temporary
+        // session. It must exercise the same event routing as the workbench.
+        let project_poll = mode == Mode::Interactive
+            || (cfg!(all(feature = "startup-metrics", not(debug_assertions)))
+                && mode == Mode::Files);
+        let adaptive_poll = project_poll || mode == Mode::Ordinary;
+        let (fast_wake, fast_events) = async_channel::bounded(1);
+        let (slow_wake, slow_events) = async_channel::bounded(1);
+        if adaptive_poll {
+            let signal = fast_wake.clone();
+            let host_action = slow_wake.clone();
+            ghostty_host::titles::watch_activity(window, move |command| {
+                let _ = signal.try_send(());
+                if command {
+                    let _ = host_action.try_send(());
+                }
+            });
+        }
+        cx.observe_window_activation(window, move |s, w, cx| {
+            if adaptive_poll {
+                let _ = fast_wake.try_send(());
+                let _ = slow_wake.try_send(());
+            }
             if !w.is_window_active() {
                 if s.modal == Some(Modal::Palette) {
                     s.act(Op::Escape, w, cx);
@@ -618,7 +679,7 @@ impl Workbench {
         // An attached sheet reads the same entity. Keep periodic work anchored
         // to the owning window for focus, geometry, and native view lookups.
         let host_window = window.window_handle().downcast::<Workbench>().unwrap();
-        let poll_editor_fast = mode == Mode::Interactive || projects::window_find_probe(mode);
+        let poll_editor_fast = project_poll || projects::window_find_probe(mode);
         cx.spawn(async move |_, cx| {
             let mut step = if cfg!(debug_assertions) && mode == Mode::EditTest && std::env::var_os("WB_LAUNCH_TEST").is_some()
             {
@@ -649,18 +710,21 @@ impl Workbench {
             #[cfg(debug_assertions)]
             let mut list_picture = None;
             let mut waiting = None;
+            let mut inactive=false;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(if mode == Mode::Ime && step > 1 {
+                let delay=if inactive {800} else if mode == Mode::Ime && step > 1 {
                         90
                     } else if mode == Mode::Ordinary || retries > 0 || step > 12 {
                         100
                     } else {
                         400
-                    }))
-                    .await;
+                    };
+                wait_for_activity(&slow_events,cx.background_executor().timer(Duration::from_millis(delay))).await;
                 if host_window
                     .update(cx, |s, w, cx| {
+                        inactive=adaptive_poll
+                            && !w.is_window_active() && !w.is_visible() && s.modal.is_none()
+                            && !s.tools.busy() && s.terminals.note_prompt.is_none();
                         #[cfg(debug_assertions)]
                         if projects::window_find_probe(mode) && ghostty_host::titles::fixture_window_occluded(w) {
                             // An occluded AppKit window can miss display ticks even
@@ -670,6 +734,7 @@ impl Workbench {
                             }
                             request_fixture_frame(w, cx);
                         }
+                        if s.poll_codex_note(w,cx) {return;}
                         if matches!(s.modal,Some(Modal::FilePrompt(..))){
                             s.poll_file_prompt(w,cx);
                             return;
@@ -723,7 +788,7 @@ impl Workbench {
                         }
                         let overview=s.poll_overview(w,cx);
                         if !overview {s.poll_reunion(w,cx);}
-                        if mode != Mode::Interactive {s.poll_project(w, cx);}
+                        if !project_poll {s.poll_project(w, cx);}
                         s.poll_tools(w, cx);
                         if !poll_editor_fast {
                             s.poll_editor(cx);
@@ -737,7 +802,7 @@ impl Workbench {
                             cx.notify();
                         }
                         s.watch_find(cx);
-                        if mode != Mode::Interactive {
+                        if !project_poll {
                             s.poll_files(w, cx);
                         }
                         if matches!(s.mode, Mode::Files | Mode::RestoreFiles) && let Some(deck)=s.shells.get(s.active) {
@@ -1906,22 +1971,42 @@ impl Workbench {
         ) || projects::window_find_probe(mode)
         {
             cx.spawn(async move |_, cx| {
+                let mut delay = 40;
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(40))
-                        .await;
+                    wait_for_activity(
+                        &fast_events,
+                        cx.background_executor().timer(Duration::from_millis(delay)),
+                    )
+                    .await;
                     if host_window
                         .update(cx, |s, w, cx| {
                             if poll_editor_fast {
                                 s.poll_editor(cx);
                             }
-                            if mode == Mode::Interactive {
+                            if project_poll {
                                 // Consume completed holds without waiting for the slow status timer.
                                 s.poll_project(w, cx);
                                 s.poll_files(w, cx);
                                 s.watch_preview_result(cx);
                             }
-                            s.poll_query(w, cx)
+                            s.poll_query(w, cx);
+                            delay = if !adaptive_poll
+                                || s.modal.is_some()
+                                || s.editor.composing
+                                || s.drag.is_some()
+                            {
+                                40
+                            } else if !w.is_window_active() && !w.is_visible() {
+                                // Occluded previews and Git inspectors do not
+                                // need input-speed fallback polling either.
+                                400
+                            } else if s.search_terminal.is_some() || s.preview || s.git.visible {
+                                40
+                            } else if !w.is_window_active() {
+                                400
+                            } else {
+                                100
+                            };
                         })
                         .is_err()
                     {
@@ -1945,6 +2030,7 @@ impl Workbench {
             cli_probe_target: None,
             notice: session.notice.clone(),
             source,
+            host_window,
             web,
             search,
             file: 0,
@@ -3339,9 +3425,10 @@ impl Workbench {
                     return;
                 }
                 if !p {
-                    self.show_source();
+                    self.show_source(cx);
                 } else if self.browser.document.is_some() {
                     self.clear_document_find();
+                    self.ensure_web(w, cx);
                     self.render_preview(cx);
                 } else {
                     self.preview = true;
@@ -3529,6 +3616,9 @@ impl Workbench {
                 }
                 if matches!(self.modal, Some(Modal::FilePrompt(..))) {
                     self.files.prompt = None;
+                }
+                if matches!(self.modal, Some(Modal::CodexNote(_))) {
+                    self.terminals.note_prompt = None;
                 }
                 if self.modal.take().is_some() {
                     if let Some(previous) = self.previous.take() {
@@ -4274,7 +4364,10 @@ impl Workbench {
         if self.modal == Some(Modal::UpdateLinks) {
             return layout;
         }
-        if matches!(self.modal, Some(Modal::FilePrompt(..) | Modal::FileBusy)) {
+        if matches!(
+            self.modal,
+            Some(Modal::FilePrompt(..) | Modal::CodexNote(_) | Modal::FileBusy)
+        ) {
             return layout;
         }
         if self.modal == Some(Modal::Finder) {
@@ -4314,6 +4407,7 @@ impl Workbench {
             let (title, body) = match modal {
                 Modal::TerminalClipboard
                 | Modal::FilePrompt(..)
+                | Modal::CodexNote(_)
                 | Modal::Amend
                 | Modal::Ref(_)
                 | Modal::Branch(_)

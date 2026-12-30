@@ -363,7 +363,7 @@ impl Workbench {
 
 impl Tools {
     fn empty_console(&self) -> bool {
-        self.shown == Log::default()
+        *self.shown == Log::default()
             && self.view.text().as_deref() == Some("")
             && self.view.selection_utf16() == Some((0, 0))
             && self.selected_active().is_none()

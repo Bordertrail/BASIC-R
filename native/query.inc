@@ -88,6 +88,7 @@ static NSString *wbCodexSelection(WBTerminal *term,const uint8_t *path,size_t le
         return;
     }
     if(action==3){
+        wbWakeWindow(self.projectHost.window);
         self.pending=@"";
         self.pendingTerminal=term==self.seedTerminal?term:nil;
         if(term){

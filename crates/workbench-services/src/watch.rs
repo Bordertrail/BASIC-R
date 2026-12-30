@@ -30,14 +30,60 @@ pub fn relevant(path: &Path) -> bool {
     true
 }
 
+// The file-name picker also searches generated folders (target, dist,
+// etc.). Track those names without forcing the tree/Git to repaint for
+// every compiler write. Keep the same exclusions as files::entries.
+#[derive(Clone, Default)]
+pub struct Names {
+    full: bool,
+    paths: BTreeSet<PathBuf>,
+}
+impl Names {
+    pub fn paths(&self) -> Option<&BTreeSet<PathBuf>> {
+        (!self.full).then_some(&self.paths)
+    }
+    pub fn is_empty(&self) -> bool {
+        !self.full && self.paths.is_empty()
+    }
+    pub fn rescan(&mut self) {
+        self.full = true;
+        self.paths.clear();
+    }
+    pub fn merge(&mut self, other: Self) {
+        if other.full {
+            self.rescan();
+        } else if !self.full {
+            self.paths.extend(other.paths);
+            if self.paths.len() > 512 {
+                self.rescan();
+            }
+        }
+    }
+    fn record(&mut self, path: &Path) {
+        if self.full
+            || path
+                .parent()
+                .is_some_and(|dir| dir.iter().any(|p| p == ".git" || p == "node_modules"))
+        {
+            return;
+        }
+        self.paths.insert(path.to_path_buf());
+        if self.paths.len() > 512 || path.as_os_str().is_empty() {
+            self.rescan();
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Changes {
     full: bool,
     paths: BTreeSet<PathBuf>,
+    names: Names,
 }
 
 impl Changes {
     pub fn record(&mut self, path: &Path) {
+        self.names.record(path);
         if !self.full && relevant(path) {
             self.paths.insert(path.to_owned());
             if self.paths.len() > 512 {
@@ -47,13 +93,24 @@ impl Changes {
     }
 
     pub fn rescan(&mut self) {
+        self.names.rescan();
+        self.rescan_tree();
+    }
+    pub fn rescan_tree(&mut self) {
         self.full = true;
         self.paths.clear();
     }
 
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+    pub fn take_names(&mut self) -> Names {
+        std::mem::take(&mut self.names)
+    }
     pub fn merge(&mut self, newer: Self) {
+        self.names.merge(newer.names);
         if newer.full {
-            self.rescan();
+            self.rescan_tree();
         } else if !self.full {
             self.paths.extend(newer.paths);
             if self.paths.len() > 512 {

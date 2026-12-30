@@ -8,12 +8,20 @@ pub(super) struct Terminals {
     cwd: Option<PathBuf>,
     pub tabs: Vec<TerminalTab>,
     pub next: usize,
+    restoring: std::collections::BTreeSet<usize>,
+    restore_job: Option<gpui::Task<()>>,
     scroll: ScrollHandle,
     probing: bool,
     processes: std::collections::HashMap<usize, [u64; 3]>,
     last_probe: Option<std::time::Instant>,
+    last_footer_check: Option<std::time::Instant>,
     latest: Option<String>,
     menu_generation: u64,
+    labels: note::Labels,
+    note_menu: Option<(usize, ghostty_host::titles::ContextMenu)>,
+    pub(super) note_prompt: Option<ghostty_host::titles::FilePrompt>,
+    #[cfg(debug_assertions)]
+    note_answer: Option<Option<&'static str>>,
     retry_pending: Option<FocusHandle>,
     launcher_selection: Option<bool>,
     feedback: Option<(String, std::time::Instant)>,
@@ -24,6 +32,7 @@ mod history_probe;
 mod launcher;
 #[cfg(debug_assertions)]
 mod manual_probe;
+mod note;
 mod order;
 pub(crate) use order::{ease_in_out, ease_out};
 impl Mode {
@@ -102,6 +111,19 @@ impl Workbench {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Pane> {
+        if tab.codex && self.mode == Mode::Interactive {
+            self.cli = codex::discover();
+        }
+        self.launch_with_cli(tab, launch, w, cx)
+    }
+
+    fn launch_with_cli(
+        &mut self,
+        tab: &TerminalTab,
+        launch: Launch<'_>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Pane> {
         // A tab in the selected project must retain the directory identity
         // captured when the project opened, even if that path was replaced.
         let engine = if tab.directory == self.session.root {
@@ -110,9 +132,6 @@ impl Workbench {
             self.engine.for_directory(&tab.directory)
         };
         let pane = if tab.codex && self.mode.uses_codex() {
-            if self.mode == Mode::Interactive {
-                self.cli = codex::discover();
-            }
             self.cli
                 .as_deref()
                 .and_then(|path| engine.codex(path, launch, w, cx))
@@ -135,7 +154,6 @@ impl Workbench {
         let mut saved = self.session.browser.terminals.clone();
         let selected = self.session.browser.terminal;
         let root = self.session.root.clone();
-        use session::Primary;
         if !saved.iter().any(|tab| tab.id == 0) {
             saved.insert(
                 0,
@@ -160,20 +178,12 @@ impl Workbench {
             if !tab.directory.is_dir() {
                 tab.directory = root.clone()
             }
-            let launch = match (tab.id, self.session.primary) {
-                (0, Primary::New) => Launch::New,
-                (0, Primary::Last) => Launch::Last,
-                _ => tab.session.as_deref().map_or(Launch::Picker, Launch::Exact),
-            };
-            // Failed launches still own their position, directory and session.
-            // No fallback shell may consume input or replace the saved ID.
-            let pane = self
-                .launch_tab(&tab, launch, w, cx)
-                .unwrap_or_else(|| self.engine.pane(Kind::TerminalLauncher, w, cx));
-            pane.show(false);
+            self.terminals.labels.update(&tab);
+            self.terminals.restoring.insert(tab.id);
+            self.shells
+                .push(self.engine.pane(Kind::TerminalLauncher, w, cx).into());
             self.terminals.next = self.terminals.next.max(tab.id.saturating_add(1));
             self.terminals.tabs.push(tab);
-            self.shells.push(pane.into());
         }
         self.terminals.next = self.terminals.next.max(1);
         self.active = self
@@ -182,12 +192,70 @@ impl Workbench {
             .iter()
             .position(|t| t.id == selected)
             .unwrap_or_default();
+        // Attach the selected PTY first. Other tabs retain their exact
+        // identity and order while waiting for the next turn of the UI.
         self.focus_terminal(w, cx);
+        if !self.terminals.restoring.is_empty() {
+            let host = self.host_window;
+            self.terminals.restore_job = Some(cx.spawn(async move |_, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(32))
+                        .await;
+                    if !host
+                        .update(cx, |s, w, cx| {
+                            if s.pages.closed[0] {
+                                return false;
+                            }
+                            if s.modal.is_some() {
+                                return true;
+                            }
+                            let Some(index) = s
+                                .terminals
+                                .tabs
+                                .iter()
+                                .position(|t| s.terminals.restoring.contains(&t.id))
+                            else {
+                                return false;
+                            };
+                            s.restore_one(index, w, cx);
+                            cx.notify();
+                            !s.terminals.restoring.is_empty()
+                        })
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+    fn restore_one(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.terminals.tabs.get(index) else {
+            return;
+        };
+        if !self.terminals.restoring.remove(&tab.id) || !self.shells[index].needs_launch() {
+            return;
+        }
+        let tab = tab.clone();
+        use session::Primary;
+        let launch = match (tab.id, self.session.primary) {
+            (0, Primary::New) => Launch::New,
+            (0, Primary::Last) => Launch::Last,
+            _ => tab.session.as_deref().map_or(Launch::Picker, Launch::Exact),
+        };
+        // Failed launches remain retryable. Never route a pending Codex
+        // session's input to a fallback shell.
+        if let Some(pane) = self.launch_with_cli(&tab, launch, w, cx) {
+            pane.show(false);
+            self.shells[index] = pane.into();
+        }
     }
     fn focus_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.refresh_terminal(true, w, cx);
     }
     pub(super) fn refresh_terminal(&mut self, focus: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.restore_one(self.active, w, cx);
         let visible = !self.tools.visible && self.pages.selected.is_none() && !self.pages.closed[0];
         let pane = &self.shells[self.active];
         pane.show(visible);
@@ -223,6 +291,7 @@ impl Workbench {
             id: self.terminals.next,
             directory: self.session.root.clone(),
             codex,
+            note: None,
             session: if let Launch::Exact(id) = launch {
                 Some(id.into())
             } else {
@@ -293,10 +362,13 @@ impl Workbench {
     ) {
         let tab = &mut self.terminals.tabs[index];
         debug_assert_eq!(tab.id, 0);
+        self.terminals.restoring.remove(&tab.id);
         self.shells[index] = self.engine.pane(Kind::TerminalLauncher, w, cx).into();
         self.shells[index].show(false);
         tab.codex = true;
         tab.session = None;
+        tab.note = None;
+        self.terminals.labels.remove(tab.id);
         tab.directory.clone_from(&self.session.root);
         self.terminals.processes.remove(&tab.id);
     }
@@ -318,6 +390,8 @@ impl Workbench {
         }
         self.cancel_tab_drag();
         self.terminals.processes.remove(&id);
+        self.terminals.restoring.remove(&id);
+        self.terminals.labels.remove(id);
         self.terminals.tabs.remove(index);
         let closed = self.shells.remove(index);
         closed.show(false);
@@ -470,11 +544,10 @@ impl Workbench {
             .track_scroll(&self.terminals.scroll);
         for (i, tab) in self.terminals.tabs.iter().enumerate() {
             let id = tab.id;
-            let name = self.shells[i]
-                .titles
-                .custom()
-                .map(str::to_owned)
-                .unwrap_or_else(|| label(tab));
+            let (name, full_note) = self
+                .terminals
+                .labels
+                .title(tab, self.shells[i].titles.custom());
             let drag = self.terminals.drag.as_ref();
             let offset = if let Some((animation, f)) = settle {
                 animation.offset(id, f)
@@ -489,6 +562,15 @@ impl Workbench {
                         .top(offset.y)
                         .when(drag.is_some_and(|v| v.lifted(id)), |d| d.opacity(0.))
                         .id(("term", id))
+                        .when(tab.codex, |d| {
+                            d.on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.codex_note_menu(id, w);
+                                }),
+                            )
+                        })
                         .flex_none()
                         .flex()
                         .items_center()
@@ -514,7 +596,8 @@ impl Workbench {
                                     d.id(("select-term", id))
                                 })
                                 .role(Role::Button)
-                                .aria_label(name.clone())
+                                .aria_label(full_note.as_ref().unwrap_or(&name).clone())
+                                .when_some(full_note, |d, text| d.relative().native_help(text))
                                 .aria_selected(self.active == i)
                                 .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                                     // Mouse-up is handled by the drag recognizer, including plain taps.
@@ -632,7 +715,7 @@ impl Workbench {
         let target = self.cli_probe_target.unwrap().process();
         let deck = &self.shells[2];
         let observation =
-            checkpoint::observe(deck, self.cli.as_deref().unwrap(), &self.session.root);
+            checkpoint::observe(deck, self.cli.as_deref().unwrap(), &self.session.root, None);
         let mut tab = TerminalTab::default();
         let id = checkpoint::reconcile(&mut tab, (!running).then_some(target), &observation);
         if running {
@@ -650,10 +733,14 @@ impl Workbench {
         }
         // A quick switch can hide the session footer before the three-second
         // timer runs. Only observe the tab about to be parked on this path.
-        let (_, pending) = self.observe_jobs(Some(self.active));
+        let (_, pending) = self.observe_jobs(Some(self.active), true);
         self.identify_sessions(pending, cx);
     }
-    fn observe_jobs(&mut self, only: Option<usize>) -> (bool, Vec<session::SessionProbe>) {
+    fn observe_jobs(
+        &mut self,
+        only: Option<usize>,
+        verify_footer: bool,
+    ) -> (bool, Vec<session::SessionProbe>) {
         let Some(cli) = self.cli.as_deref() else {
             return (false, vec![]);
         };
@@ -663,8 +750,9 @@ impl Workbench {
             if only.is_some_and(|i| i != index) || deck.needs_launch() {
                 continue;
             }
-            let job = checkpoint::observe(deck, cli, &tab.directory);
             let previous = self.terminals.processes.get(&tab.id).copied();
+            let known = previous.filter(|_| tab.session.is_some() && !verify_footer);
+            let job = checkpoint::observe(deck, cli, &tab.directory, known);
             let before = tab.clone();
             if let Some(current) = checkpoint::reconcile(tab, previous, &job) {
                 self.terminals.processes.insert(tab.id, current);
@@ -699,7 +787,7 @@ impl Workbench {
         }
         // Capture surface identity on the owning thread, even when the
         // periodic lookup is still in flight as the user closes the window.
-        let (_, mut pending) = self.observe_jobs(None);
+        let (_, mut pending) = self.observe_jobs(None, true);
         self.remember_files();
         let (tabs, selected) = self.terminal_snapshot();
         pending.sort_by_key(|job| (job.tab != selected, job.footer.is_none()));
@@ -714,6 +802,7 @@ impl Workbench {
             .any(Pane::command_finished)
         {
             self.terminals.last_probe = None;
+            self.terminals.last_footer_check = None;
         }
         if self.terminals.probing
             || self
@@ -724,7 +813,16 @@ impl Workbench {
             return;
         }
         self.terminals.last_probe = Some(std::time::Instant::now());
-        let (changed, pending) = self.observe_jobs(None);
+        // A thread can change inside a live CLI process. Sample known
+        // footers periodically, immediately on switch/exit and at shutdown.
+        let verify = self
+            .terminals
+            .last_footer_check
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(12));
+        if verify {
+            self.terminals.last_footer_check = self.terminals.last_probe;
+        }
+        let (changed, pending) = self.observe_jobs(None, verify);
         if changed {
             self.remember_files();
             cx.notify();
@@ -759,7 +857,7 @@ impl Workbench {
                 // Re-observe on the UI thread after the database read. A tab
                 // may have been reordered, replaced, moved, closed or switched
                 // threads without changing its process identity.
-                let (observed, current) = s.observe_jobs(None);
+                let (observed, current) = s.observe_jobs(None, false);
                 let assigned = session::update_saved_ids(&mut s.terminals.tabs, &current, |now| {
                     found
                         .iter()

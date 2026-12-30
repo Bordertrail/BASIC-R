@@ -1,7 +1,11 @@
 //! BASIC declaration queries and editor color roles. TextKit consumes UTF-16 ranges.
 pub mod environment;
 mod lex;
-use std::{path::Path, sync::LazyLock};
+use std::{
+    ops::Range,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator};
 
 pub const MAX_BYTES: usize = 256 * 1024;
@@ -29,7 +33,97 @@ pub struct Symbol {
 }
 
 #[derive(Clone, Default)]
-pub struct ParseCache(Option<(Syntax, std::sync::Arc<str>, tree_sitter::Tree)>);
+pub struct ParseCache(Option<Parsed>);
+
+#[derive(Clone)]
+struct Parsed {
+    language: Syntax,
+    source: Arc<str>,
+    tree: tree_sitter::Tree,
+    // Compact UTF-16 spans, shared while an edit is being processed.
+    colors: Arc<[[u32; 3]]>,
+}
+
+struct PaintEdit {
+    bytes: Range<usize>,
+    prefix: usize,
+    suffix: usize,
+    shift: isize,
+    previous: Arc<[[u32; 3]]>,
+}
+
+// The bundled color patterns never combine two top-level statements.
+// Restrict a query only when both parses agree on the enclosing statement
+// and Tree-sitter reports no structural changes outside it. Symbols always
+// get a fresh query (including the 300-symbol cutoff and line numbers).
+fn enclosing(tree: &tree_sitter::Tree, start: usize, end: usize) -> Option<Range<usize>> {
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut node = root.descendant_for_byte_range(start, end)?;
+    while let Some(parent) = node.parent() {
+        if parent == root {
+            return (node.start_byte() < start && end < node.end_byte()).then(|| node.byte_range());
+        }
+        node = parent;
+    }
+    None
+}
+fn units(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
+}
+impl Parsed {
+    fn paint_edit(
+        &self,
+        old: Range<usize>,
+        source: &str,
+        tree: &tree_sitter::Tree,
+        change: &tree_sitter::InputEdit,
+    ) -> Option<PaintEdit> {
+        let bytes = enclosing(tree, change.start_byte, change.new_end_byte)?;
+        if old.start != bytes.start
+            || self.source.len() - old.end != source.len() - bytes.end
+            || self
+                .tree
+                .changed_ranges(tree)
+                .any(|r| r.start_byte < bytes.start || r.end_byte > bytes.end)
+        {
+            return None;
+        }
+        let start = units(&source[..bytes.start]);
+        let end = start + units(&self.source[old]);
+        let prefix = self.colors.partition_point(|s| (s[0] as usize) < start);
+        let suffix = self.colors.partition_point(|s| (s[0] as usize) < end);
+        let shift = (units(&source[bytes.clone()]) + start) as isize - end as isize;
+        Some(PaintEdit {
+            bytes,
+            prefix,
+            suffix,
+            shift,
+            previous: self.colors.clone(),
+        })
+    }
+}
+impl PaintEdit {
+    fn restore(&self, output: &mut Analysis, which: Range<usize>, shift: isize) {
+        output
+            .spans
+            .extend(self.previous[which].iter().map(|&[start, len, role]| {
+                [
+                    (start as usize)
+                        .checked_add_signed(shift)
+                        .expect("span after edited statement"),
+                    len as usize,
+                    role as usize,
+                ]
+            }));
+    }
+}
 
 fn point(text: &str) -> tree_sitter::Point {
     let row = text.bytes().filter(|&b| b == b'\n').count();
@@ -155,13 +249,21 @@ impl Syntax {
         if parser.set_language(&rules.language).is_err() {
             return result;
         }
+        let mut paint = None;
         let tree = match previous {
-            Some((language, old, tree)) if language == self && &*old == source => tree,
-            Some((language, old, mut tree)) if language == self => {
-                tree.edit(&edit(&old, source));
-                let Some(parsed) = parser.parse(source, Some(&tree)) else {
+            Some(old) if old.language == self && &*old.source == source => old.tree,
+            Some(mut old) if old.language == self => {
+                let change = edit(&old.source, source);
+                let range = if old.colors.is_empty() {
+                    None
+                } else {
+                    enclosing(&old.tree, change.start_byte, change.old_end_byte)
+                };
+                old.tree.edit(&change);
+                let Some(parsed) = parser.parse(source, Some(&old.tree)) else {
                     return result;
                 };
+                paint = range.and_then(|r| old.paint_edit(r, source, &parsed, &change));
                 parsed
             }
             _ => {
@@ -171,16 +273,22 @@ impl Syntax {
                 parsed
             }
         };
-        let offsets = utf16_offsets(source);
+        let offsets = (!source.is_ascii()).then(|| utf16_offsets(source));
+        let offset = |i: usize| offsets.as_ref().map_or(i, |v| v[i]);
         for (query, symbols) in [(&rules.colors, false), (&rules.symbols, true)] {
             let mut cursor = QueryCursor::new();
+            if !symbols && let Some(edit) = &paint {
+                result.spans.reserve(edit.previous.len());
+                edit.restore(&mut result, 0..edit.prefix, 0);
+                cursor.set_byte_range(edit.bytes.clone());
+            }
             let mut matches = cursor.captures(query, tree.root_node(), source.as_bytes());
             while let Some((found, index)) = matches.next() {
                 let cap = found.captures[*index];
                 let role = query.capture_names()[cap.index as usize];
                 let range = cap.node.byte_range();
-                let start = offsets[range.start];
-                let end = offsets[range.end];
+                let start = offset(range.start);
+                let end = offset(range.end);
                 if end <= start {
                     continue;
                 }
@@ -218,7 +326,20 @@ impl Syntax {
                 }
             }
         }
-        cache.0 = Some((self, source.into(), tree));
+        if let Some(edit) = paint {
+            edit.restore(&mut result, edit.suffix..edit.previous.len(), edit.shift);
+        }
+        let colors = if source.len() >= 16 * 1024 && result.spans.len() <= 32768 {
+            result.spans.iter().map(|s| s.map(|n| n as u32)).collect()
+        } else {
+            Arc::default()
+        };
+        cache.0 = Some(Parsed {
+            language: self,
+            source: source.into(),
+            tree,
+            colors,
+        });
         result
     }
 }
@@ -269,6 +390,42 @@ mod tests {
         ] {
             assert_eq!(lang.update(text, &mut cache), lang.analyze(text));
             assert!(cache.0.is_some());
+        }
+    }
+    #[test]
+    fn incremental_colors_match_fresh_queries_at_boundaries_and_after_parse_errors() {
+        for (lang, body) in [
+            (Syntax::Java, "class 示例 { void run() { done(1); } }\n"),
+            (Syntax::Js, "export function test() { return fn(1); }\n"),
+            (
+                Syntax::Ts,
+                "export function test(): number { return fn(1); }\n",
+            ),
+            (
+                Syntax::Tsx,
+                "const Test = () => <View title=\"😀\">{fn(1)}</View>;\n",
+            ),
+        ] {
+            let text = body.repeat(530);
+            let mut cache = ParseCache::default();
+            lang.update(&text, &mut cache);
+            assert!(!cache.0.as_ref().unwrap().colors.is_empty());
+            for (line, insert) in [
+                (0, "12345"),
+                (201, "'😀e\u{301}'"),
+                (350, "\n变量"),
+                (529, ""),
+                (5, "/*"),
+                (10, "3*/"),
+                (90, "42"),
+            ] {
+                let mut next = text.clone();
+                let i = line * body.len() + body.find('1').unwrap();
+                next.replace_range(i..i + 1, insert);
+                for source in [&next, &text] {
+                    assert_eq!(lang.update(source, &mut cache), lang.analyze(source));
+                }
+            }
         }
     }
     #[test]

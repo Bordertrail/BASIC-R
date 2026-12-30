@@ -1,5 +1,5 @@
 //! A tooltip registration lives exactly as long as the corresponding GPUI element.
-use gpui::{Bounds, Pixels, Window};
+use gpui::{Bounds, Pixels, SharedString, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{ffi::c_void, ptr::NonNull};
 
@@ -29,12 +29,12 @@ impl Drop for Region {
 struct Registration {
     bounds: Bounds<Pixels>,
     height: Pixels,
-    text: String,
+    text: SharedString,
     _region: Region,
 }
 
 /// Call during paint from a child of a uniquely identified control.
-pub fn paint_help(window: &mut Window, bounds: Bounds<Pixels>, text: String) {
+pub fn paint_help(window: &mut Window, bounds: Bounds<Pixels>, text: SharedString) {
     let bounds = bounds.intersect(&window.content_mask().bounds);
     if text.is_empty() || bounds.is_empty() {
         return;

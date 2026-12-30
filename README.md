@@ -6,6 +6,8 @@
 
 在源码编辑器里，按 ⌘/ 注释当前行或选中的多行，再按一次取消。示例中，`.env` 的 `PORT=5173` 会变成 `# PORT=5173`。缩进会保留，多行选区跳过空行。可以按 ⌘Z 撤销，按 ⌘S 才会保存。支持 .env 系列、Shell、Python、YAML、Java、JavaScript、TypeScript、Rust、SQL 等有行注释语法的文件。只读视图、输入法组字和终端不使用此编辑快捷键。
 
+候选 111 优化了图片和大表格预览、文件刷新、搜索、终端后台活动、任务日志及多项目恢复。切换预览时以最后一次选择为准。特别长的表格行会跨页显示，原始值保留。实测结果和前台复测条件见[性能与内存优化验收](docs/BASIC-R性能与内存优化验收.md)。
+
 从源码构建请参阅下方的构建说明。文档中的 `dist/`、`target/` 和 `.cache/` 路径指向本地安装包、测试记录和构建缓存，不随 Git 仓库发布。
 
 BASIC-R 的原创代码使用 [MIT 许可证](LICENSE)。[Ghostty](vendor/ghostty/LICENSE)、[GPUI](vendor/gpui/LICENSE-APACHE)、[AccessKit](vendor/accesskit_macos/LICENSE-MIT)、[JetBrains Mono](vendor/jetbrains-mono/OFL.txt)、[ripgrep](vendor/ripgrep/LICENSES)、[Sparkle](vendor/sparkle/LICENSE) 和 [swift-cmark](vendor/swift-cmark/COPYING) 等第三方组件保留各自的许可和版权声明。
@@ -283,6 +285,8 @@ basicr="$PWD/dist/BASIC-R.app/Contents/MacOS/BASIC-R"
 
 ## Codex CLI
 
+右键点击 Codex 标签，选择「添加备注…」或「编辑备注…」。标签显示前 10 个字符，超出部分以省略号表示，悬停可看全文。组合字符和 Emoji 按可见字符计数。清空备注并确认即可恢复原标签名。
+
 如果原有 Codex 标签未能启动，先确认本机 CLI 可用。在原标签内选择「恢复项目 Codex 会话」，或者选择「新建 Codex 会话」。在成功启动前，程序保留该标签的目录和会话编号。右侧的加号可以单独打开 Shell。
 
 1. 安装 Codex CLI 后，在项目的「文件」菜单打开「Codex 会话…」，选择新建、选择历史会话或恢复最近会话。登录和授权在 CLI 内完成。交互模式使用本机 CLI 和账户，隔离测试另建临时资料目录。
@@ -456,6 +460,8 @@ scripts/verify.sh --ime       # 需要在专用 cat 窗口按键，步骤见下�
 
 其他键盘及全屏复测可启动 `open -n dist/BASIC-R.app --args --keyboard-check`。还可查看[交互检查清单](resources/checks.txt)。
 
+运行 `cargo run --locked --release -p workbench-services --example preview_bench`，可在独立进程中测 PNG、CSV 和 Excel 预览。程序在临时目录生成样本，输出 5 次测量的时间和内存，并核对文件复查和关闭后的引用。此测试无需打开工作台窗口。
+
 在图形桌面下运行 `python3 scripts/benchmark.py` 可复测九个工作区内存场景。用 `python3 scripts/benchmark.py --cycles 5` 可以在同一进程连续复测五轮。默认使用上面构建的调试应用，另可设置 `WB_BUNDLE` 指定调试包。用 `scripts/verify.sh --keys` 和 `scripts/verify.sh --clip` 可分别复测按键表和私有剪贴板确认。
 
 可在图形桌面运行 `scripts/verify.sh --pickers` 核对本地 Git 多地址推送、分支切换、逐文件差异和多条 Stash 恢复，`scripts/verify.sh --kitty` 核对独立终端的剪贴板授权，`scripts/verify.sh --diagnostics` 核对配置诊断、关于页、主题文件、前景与背景覆盖、失效后的恢复。三者均使用临时数据，已纳入 `--all`。
@@ -464,7 +470,7 @@ scripts/verify.sh --ime       # 需要在专用 cat 窗口按键，步骤见下�
 
 本地保留 GPUI 0.3.0 的库源码、资源和许可证。vendor/gpui 中的窗口代码配合 gpui_platform_macos 判断拖动时指针下的最前窗口，保留同窗拖入终端的行为。更新 GPUI 时应核对两个窗口重叠、同窗拖放和取消后的鼠标位置。
 
-本地保留 gpui_platform_apple 0.3.0 的源码，仅调整 build.rs，避免发布的 Metal 着色器带入机器上的工程路径。升级该依赖时应核对构建参数与许可证。用 `python3 -B scripts/compare_bundles.py /路径一/BASIC-R.app /路径二/BASIC-R.app` 比较两份应用的文件内容、权限、目录和符号链接。安装包容器及中间静态库不在此比较范围内。
+本地保留 gpui_platform_apple 0.3.0 的源码，调整 build.rs 以避免发布的 Metal 着色器带入机器上的工程路径。GPUI 的本地改动还包括原生控件按需挂载、完全遮挡时的图形缓冲回收和标签总览的缩放读回。更新这些依赖时应核对构建参数、许可证、Metal 缓冲生命周期和窗口恢复首帧。用 `python3 -B scripts/compare_bundles.py /路径一/BASIC-R.app /路径二/BASIC-R.app` 比较两份应用的文件内容、权限、目录和符号链接。安装包容器及中间静态库不在此比较范围内。
 
 项目搜索使用 [ripgrep 15.2.0 官方 macOS arm64 归档](https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-aarch64-apple-darwin.tar.gz)。归档 SHA-256 是 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4。vendor/ripgrep/rg 是归档内未修改的程序，许可证在 vendor/ripgrep/LICENSES。构建校验两份文件的摘要，签名应用内的副本，解包后用临时文件验证。应用内路径为 Contents/MacOS/basic-r-rg。
 

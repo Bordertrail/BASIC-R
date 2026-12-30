@@ -17,7 +17,33 @@ use std::{
     ptr::NonNull,
     rc::Rc,
 };
+use workbench_services::files::FileBytes;
 use workbench_services::tasks::{ManagedDirectory, ManagedProgram};
+
+// Ownership of one immutable Arc is transferred to NSData. WebKit may keep
+// the response after the document closes, or release it on a different thread.
+#[repr(C)]
+struct PreviewBuffer {
+    bytes: *const u8,
+    len: usize,
+    owner: *const c_void,
+}
+impl PreviewBuffer {
+    fn transfer(data: std::sync::Arc<FileBytes>) -> Self {
+        Self {
+            bytes: data.as_ptr(),
+            len: data.len(),
+            owner: std::sync::Arc::into_raw(data).cast(),
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn wb_release_preview(owner: *const c_void) {
+    // SAFETY: wbPreviewData consumes exactly one ownership token, including
+    // the special case of an empty HTML response.
+    unsafe { drop(std::sync::Arc::from_raw(owner.cast::<FileBytes>())) }
+}
 
 pub fn application_support() -> Option<std::path::PathBuf> {
     unsafe extern "C" {
@@ -302,9 +328,11 @@ unsafe extern "C" {
         ptr: *mut c_void,
         root: *const c_char,
         path: *const c_char,
-        html: *const c_char,
-        picture: bool,
+        html: PreviewBuffer,
+        picture: PreviewBuffer,
+        mime: *const c_char,
     ) -> bool;
+    fn wb_clear_preview(ptr: *mut c_void);
     fn wb_take_picture_zoom(ptr: *mut c_void) -> i32;
     fn wb_preview_event(
         ptr: *mut c_void,
@@ -378,6 +406,8 @@ unsafe extern "C" {
     fn wb_task_links(view: *mut c_void, pairs: *const usize, count: usize);
     fn wb_task_output(
         view: *mut c_void,
+        offset: usize,
+        kept: usize,
         data: *const u8,
         len: usize,
         pairs: *const usize,
@@ -619,12 +649,46 @@ impl Drop for OwnedView {
         unsafe { wb_release(self.0.as_ptr()) }
     }
 }
+// Only the UI thread can own a native pane. Non-terminal controls keep a
+// construction recipe until first paint or the first real model operation.
+struct PaneView {
+    raw: std::cell::OnceCell<OwnedView>,
+    factory: std::cell::RefCell<Option<Box<dyn FnOnce() -> OwnedView>>>,
+}
+impl PaneView {
+    fn ready(raw: OwnedView) -> Self {
+        Self {
+            raw: raw.into(),
+            factory: Default::default(),
+        }
+    }
+    fn configure(&self, apply: impl FnOnce(*mut c_void) + 'static) {
+        if let Some(view) = self.raw.get() {
+            apply(view.0.as_ptr());
+        } else {
+            let make = self.factory.take().expect("pending control");
+            self.factory.replace(Some(Box::new(move || {
+                let view = make();
+                apply(view.0.as_ptr());
+                view
+            })));
+        }
+    }
+}
+impl std::ops::Deref for PaneView {
+    type Target = OwnedView;
+    fn deref(&self) -> &Self::Target {
+        self.raw
+            .get_or_init(|| self.factory.take().expect("pending control")())
+    }
+}
+
 pub struct Pane {
     generation: u64,
     inspector: std::cell::RefCell<Option<inspector::Inspector>>,
     pub titles: titles::Titles,
     pub view: NativeView,
-    owner: Rc<OwnedView>,
+    owner: Rc<PaneView>,
     kind: Kind,
     smoke: bool,
     _runtime: Rc<Runtime>,
@@ -835,6 +899,68 @@ impl Engine {
             return self.failed_terminal(window, cx);
         }
         panic!("Could not attach workspace view")
+    }
+    /// Reserve routing now. Never postpone creating a terminal or a PTY.
+    pub fn deferred_control(
+        &self,
+        kind: Kind,
+        source: &Pane,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Pane {
+        let make = match kind {
+            Kind::Source => wb_editor as unsafe extern "C" fn() -> *mut c_void,
+            Kind::Query => wb_query,
+            Kind::Color => wb_color_well,
+            _ => panic!("only local controls may be deferred"),
+        };
+        let primary = Rc::downgrade(&source.owner);
+        let owner = Rc::new(PaneView {
+            raw: Default::default(),
+            factory: std::cell::RefCell::new(Some(Box::new(move || {
+                let view =
+                    OwnedView(NonNull::new(unsafe { make() }).expect("could not create control"));
+                if kind == Kind::Source
+                    && let Some(primary) = primary.upgrade()
+                {
+                    unsafe extern "C" {
+                        fn wb_inherit_editor_face(
+                            view: *mut c_void,
+                            source: *mut c_void,
+                            pattern: bool,
+                        );
+                    }
+                    unsafe { wb_inherit_editor_face(view.0.as_ptr(), primary.0.as_ptr(), false) };
+                }
+                #[cfg(any(debug_assertions, feature = "startup-metrics"))]
+                if std::env::var_os("WB_CONTROL_METRICS").is_some() {
+                    eprintln!(
+                        "BASIC-R materialized {}",
+                        match kind {
+                            Kind::Source => "editor",
+                            Kind::Color => "color",
+                            _ => "query",
+                        }
+                    );
+                }
+                view
+            }))),
+        });
+        let control = owner.clone();
+        // SAFETY: the closure holds the +1 reference until the view is
+        // attached. These controls never transfer to another host.
+        let view = unsafe { NativeView::new_deferred(move || control.0, window, cx) };
+        view.set_background(gpui::rgb(BASE_COLOR.get()), cx);
+        Pane {
+            generation: next_attachment(),
+            inspector: Default::default(),
+            titles: Default::default(),
+            view,
+            owner,
+            kind,
+            smoke: self.smoke,
+            _runtime: self.runtime.clone(),
+        }
     }
     /// Preserve the window and keyboard routing if Zig cannot open the first
     /// surface. No PTY, process, or input destination exists behind this view.
@@ -1054,7 +1180,7 @@ impl Engine {
                 Default::default()
             },
             view,
-            owner: Rc::new(owner),
+            owner: Rc::new(PaneView::ready(owner)),
             kind,
             smoke: self.smoke,
             _runtime: self.runtime.clone(),
@@ -1405,14 +1531,16 @@ impl Pane {
     }
     pub fn multiline(&self, lines: i32) {
         assert!(self.kind == Kind::Query);
-        unsafe { wb_multiline(self.ptr(), lines) }
+        self.owner
+            .configure(move |p| unsafe { wb_multiline(p, lines) })
     }
     pub fn message_field(&self, minimum: i32, lines: i32) {
         assert!(self.kind == Kind::Query && minimum >= 1 && lines >= minimum);
         unsafe extern "C" {
             fn wb_message_field(view: *mut c_void, minimum: i32, lines: i32);
         }
-        unsafe { wb_message_field(self.ptr(), minimum, lines) }
+        self.owner
+            .configure(move |p| unsafe { wb_message_field(p, minimum, lines) })
     }
     pub fn message_background(&self, rgb: u32) {
         assert!(self.kind == Kind::Query);
@@ -1502,7 +1630,7 @@ impl Pane {
         unsafe extern "C" {
             fn wb_plain_field(ptr: *mut c_void);
         }
-        unsafe { wb_plain_field(self.ptr()) }
+        self.owner.configure(|p| unsafe { wb_plain_field(p) })
     }
     pub fn tree_filter(&self) {
         assert!(self.kind == Kind::Query);
@@ -1590,6 +1718,13 @@ impl Pane {
         let text = CString::new(expected).unwrap_or_default();
         self.smoke && unsafe { wb_fixture_label_copy(self.ptr(), text.as_ptr()) }
     }
+    /// One-time setup only. Later edits must go through set_query.
+    pub fn initial_query(&self, label: &str) {
+        assert!(self.kind == Kind::Query);
+        let label = CString::new(label).unwrap_or_default();
+        self.owner
+            .configure(move |p| unsafe { wb_set_query(p, label.as_ptr(), c"".as_ptr()) })
+    }
     pub fn set_query(&self, label: &str, value: Option<&str>) {
         assert!(self.kind == Kind::Query);
         let label = CString::new(label).unwrap_or_default();
@@ -1643,11 +1778,16 @@ impl Pane {
                 count: usize,
             );
         }
-        let views = editors.map(|p| {
+        let mut views = [std::ptr::null_mut(); 4];
+        let mut count = 0;
+        for p in editors {
             assert!(p.kind == Kind::Source);
-            p.ptr()
-        });
-        unsafe { wb_match_editor_faces(self.terminal(), views.as_ptr(), views.len()) }
+            if let Some(view) = p.owner.raw.get() {
+                views[count] = view.0.as_ptr();
+                count += 1;
+            }
+        }
+        unsafe { wb_match_editor_faces(self.terminal(), views.as_ptr(), count) }
     }
     pub fn inherit_editor_face(&self, source: &Pane) {
         assert!(source.kind == Kind::Source && matches!(self.kind, Kind::Source | Kind::Query));
@@ -1717,6 +1857,9 @@ impl Pane {
     }
     pub fn load(&self, text: &str) {
         assert!(matches!(self.kind, Kind::Source | Kind::Preview));
+        if text.is_empty() && self.owner.raw.get().is_none() {
+            return;
+        }
         let s = CString::new(text).expect("cannot display embedded NUL");
         unsafe { wb_load(self.ptr(), s.as_ptr(), false) }
     }
@@ -1750,25 +1893,51 @@ impl Pane {
         }
         self.kind == Kind::Preview && unsafe { wb_picture_zoom(self.ptr(), percent) }
     }
-    pub fn preview(&self, root: &Path, path: &Path, html: String, picture: bool) -> bool {
+    pub fn clear_preview(&self) {
         assert!(self.kind == Kind::Preview);
-        let (Ok(root), Ok(path), Ok(html)) = (
+        unsafe { wb_clear_preview(self.ptr()) }
+    }
+    pub fn preview(
+        &self,
+        root: &Path,
+        path: &Path,
+        html: String,
+        picture: Option<(&str, std::sync::Arc<FileBytes>)>,
+    ) -> bool {
+        assert!(self.kind == Kind::Preview);
+        let (Ok(root), Ok(path)) = (
             CString::new(root.as_os_str().as_encoded_bytes()),
             CString::new(path.as_os_str().as_encoded_bytes()),
-            CString::new(html),
         ) else {
             return false;
         };
-        if root.to_str().is_err() || path.to_str().is_err() {
+        if root.to_str().is_err() || path.to_str().is_err() || html.as_bytes().contains(&0) {
             return false;
         }
+        let (mime, image) = match picture {
+            Some((mime, bytes)) => {
+                let Ok(mime) = CString::new(mime) else {
+                    return false;
+                };
+                (Some(mime), PreviewBuffer::transfer(bytes))
+            }
+            None => (
+                None,
+                PreviewBuffer {
+                    bytes: std::ptr::null(),
+                    len: 0,
+                    owner: std::ptr::null(),
+                },
+            ),
+        };
         unsafe {
             wb_preview(
                 self.ptr(),
                 root.as_ptr(),
                 path.as_ptr(),
-                html.as_ptr(),
-                picture,
+                PreviewBuffer::transfer(std::sync::Arc::new(html.into_bytes().into())),
+                image,
+                mime.as_ref().map_or(std::ptr::null(), |m| m.as_ptr()),
             )
         }
     }
@@ -2116,10 +2285,21 @@ impl Pane {
             wb_task_links(self.editor(), links.as_ptr().cast(), links.len());
         }
     }
+    pub fn initial_task_output(&self) {
+        assert!(self.kind == Kind::Source);
+        self.owner.configure(|p| unsafe {
+            wb_task_output(p, 0, 0, b"".as_ptr(), 0, std::ptr::null(), 0)
+        });
+    }
     pub fn task_output(&self, text: &str, links: &[[usize; 2]]) {
+        self.update_task_output(0, 0, text, links);
+    }
+    pub fn update_task_output(&self, offset: usize, kept: usize, text: &str, links: &[[usize; 2]]) {
         unsafe {
             wb_task_output(
                 self.editor(),
+                offset,
+                kept,
                 text.as_ptr(),
                 text.len(),
                 links.as_ptr().cast(),
@@ -2143,7 +2323,8 @@ impl Pane {
         unsafe extern "C" {
             fn wb_diff_style(ptr: *mut c_void);
         }
-        unsafe { wb_diff_style(self.editor()) }
+        assert!(self.kind == Kind::Source);
+        self.owner.configure(|p| unsafe { wb_diff_style(p) })
     }
     pub fn diff_probe(&self) -> bool {
         unsafe extern "C" {
@@ -2175,6 +2356,9 @@ impl Pane {
         unsafe { wb_editable(self.editor(), enabled) }
     }
     pub fn context_action(&self) -> i32 {
+        if self.owner.raw.get().is_none() {
+            return 0;
+        }
         unsafe { wb_context_action(self.editor()) }
     }
     pub fn context_probe(&self) -> bool {
@@ -2182,6 +2366,42 @@ impl Pane {
     }
     pub fn revision(&self) -> u64 {
         unsafe { wb_revision(self.editor()) }
+    }
+    pub fn text_length(&self) -> usize {
+        unsafe extern "C" {
+            fn wb_text_length(ptr: *mut c_void) -> usize;
+        }
+        unsafe { wb_text_length(self.editor()) }
+    }
+    pub fn bounded_source(&self, limit: usize) -> Option<String> {
+        unsafe extern "C" {
+            fn wb_copy_source(ptr: *mut c_void, dest: *mut u8, capacity: usize) -> usize;
+        }
+        let units = self.text_length();
+        if units > limit {
+            return None;
+        }
+        // One UTF-16 code unit encodes to at most three UTF-8 bytes.
+        let mut bytes = vec![0; limit.min(units.saturating_mul(3))];
+        // SAFETY: the synchronous copy writes at most capacity bytes and
+        // never retains dest. An incomplete conversion returns SIZE_MAX.
+        let count = unsafe { wb_copy_source(self.editor(), bytes.as_mut_ptr(), bytes.len()) };
+        if count > bytes.len() {
+            return None;
+        }
+        bytes.truncate(count);
+        String::from_utf8(bytes).ok()
+    }
+    pub fn matches_source(&self, expected: &str, length: usize) -> bool {
+        unsafe extern "C" {
+            fn wb_matches_source(
+                ptr: *mut c_void,
+                expected: *const u8,
+                bytes: usize,
+                length: usize,
+            ) -> bool;
+        }
+        unsafe { wb_matches_source(self.editor(), expected.as_ptr(), expected.len(), length) }
     }
     pub fn composing(&self) -> bool {
         unsafe { wb_composing(self.editor()) }
@@ -2707,7 +2927,7 @@ impl Pane {
         unsafe extern "C" {
             fn wb_palette_input(ptr: *mut c_void);
         }
-        unsafe { wb_palette_input(self.ptr()) }
+        self.owner.configure(|p| unsafe { wb_palette_input(p) })
     }
 }
 
