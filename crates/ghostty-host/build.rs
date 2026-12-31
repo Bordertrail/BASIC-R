@@ -129,7 +129,9 @@ fn main() {
         .flag("-Wno-unused-parameter")
         .compile("workbench_bridge");
     println!("cargo:rustc-link-search=native={}", kit.display());
-    println!("cargo:rustc-link-lib=static=ghostty-internal");
+    // Link the shared build input at final link time. Do not copy the
+    // entire Zig archive into every feature/profile variant of this rlib.
+    println!("cargo:rustc-link-lib=static:-bundle=ghostty-internal");
     for name in [
         "AppKit",
         "ImageIO",

@@ -5,6 +5,7 @@ import urllib.parse
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import sys
 import tempfile
 
@@ -58,6 +59,8 @@ def destination(raw):
         if tuple(part.casefold() for part in parent.parts[:len(boundary)]) == boundary:
             raise ValueError("Use a staging directory outside installed applications")
     path = parent / NAME
+    if (parent / ".basic-r-complete").exists():
+        raise ValueError("Refusing to overwrite a retained release or rollback")
     if path.is_symlink() or path.exists():
         check_identity(path)
     return path
@@ -87,9 +90,10 @@ def publish(raw, built):
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(output))
     if previous:
-        print(f"Previous build retained at {built}", file=sys.stderr)
-    else:
-        built.parent.rmdir()
+        # Only the verified app displaced by this swap is disposable.
+        check_identity(built)
+        shutil.rmtree(built)
+    built.parent.rmdir()
     return output
 
 

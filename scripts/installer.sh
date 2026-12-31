@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p target
 stage=$(mktemp -d "$PWD/target/installer.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
 root="$stage/root"
 app="$root/BASIC-R.app"
 pkg="$stage/BASIC-R.pkg"
@@ -127,5 +128,5 @@ codesign --verify --deep --strict "$unpacked"
 printf '%s\n' '前😀' 'SearchFixture' >"$stage/fixture.txt"
 test "$(env -i "$unpacked/Contents/MacOS/basic-r-rg" --no-config -n '^SearchFixture$' "$stage/fixture.txt")" = '2:SearchFixture'
 python3 -B scripts/compare_bundles.py "$app" "$unpacked"
-shasum -a 256 "$pkg"
+python3 -B scripts/cleanup.py --publish "$stage"
 printf 'Verified local package, ad hoc application signature, no notarization.\n'

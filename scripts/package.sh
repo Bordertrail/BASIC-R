@@ -13,6 +13,9 @@ case "${1:-}" in
 esac
 destination="${WB_BUNDLE:-$output/BASIC-R.app}"
 app=$(python3 scripts/bundle.py stage "$destination")
+stage=${app%/BASIC-R.app}
+[[ "${stage##*/}" == .basic-r-build-?* ]]
+trap 'rm -rf -- "$stage"' EXIT
 scripts/engine.sh
 # Stage the executable and metadata from the same Cargo invocation, including
 # when a release or a measurement build uses its own CARGO_TARGET_DIR.
@@ -97,3 +100,4 @@ done
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 python3 scripts/bundle.py publish "$destination" "$app"
+trap - EXIT

@@ -1,0 +1,126 @@
+"""Retention tests only touch disposable data."""
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import archive_source
+import bundle
+import cleanup
+import install_local
+from bundle import NAME
+
+
+def digest(app):
+    return (app / "Contents/MacOS/BASIC-R").read_text()
+
+
+def build(path, version):
+    exe = path / NAME / "Contents/MacOS/BASIC-R"
+    exe.parent.mkdir(parents=True)
+    exe.write_text(version)
+    return path / NAME
+
+
+class Retention(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.dist = self.root / "dist"
+        self.apps = self.root / "Applications"
+        self.apps.mkdir()
+
+    def publish(self, version):
+        with tempfile.TemporaryDirectory(dir=self.root) as folder:
+            stage = Path(folder)
+            build(stage / "root", version)
+            (stage / cleanup.PKG).write_text(version)
+            return cleanup.publish(stage, self.dist, digest)
+
+    def test_release_pair_repeated_build_and_user_notes(self):
+        first = self.publish("a")
+        note = first / "benchmark.json"
+        note.write_text("keep")
+        second = self.publish("b")
+        with self.assertRaises(ValueError):
+            bundle.stage(first / NAME)
+        self.assertEqual(second, self.publish("b"))
+        self.assertTrue((first / NAME).exists())
+        third = self.publish("c")
+        self.assertFalse((first / NAME).exists())
+        self.assertFalse((first / cleanup.PKG).exists())
+        self.assertEqual(note.read_text(), "keep")
+        for folder in (second, third):
+            self.assertEqual(digest(folder / NAME), (folder / cleanup.PKG).read_text())
+
+    def test_unmanaged_changed_and_linked_copies_never_count(self):
+        foreign = build(self.dist / "release-14", "user")
+        original = self.publish("a")
+        (original / cleanup.PKG).write_text("modified")
+        good = self.publish("b")
+        (self.dist / "release-91").symlink_to(original)
+        self.publish("c")
+        self.assertTrue((good / NAME).exists())
+        self.publish("d")
+        self.assertFalse(good.exists())
+        self.assertTrue(foreign.exists())
+        self.assertTrue((original / NAME).exists())
+        self.assertTrue((self.dist / "release-91").is_symlink())
+
+    @patch.object(install_local, "verify", side_effect=digest)
+    def test_install_rotate_and_restore(self, verify):
+        archive = self.dist / "rollback"
+        prev = None
+        for version in "abcd":
+            prev, backup = install_local.install(build(self.root / version, version),
+                                                 self.apps, archive, prev)
+        self.assertEqual(digest(backup), "c")
+        self.assertCountEqual([digest(p) for p in archive.glob("*/" + NAME)], ["b", "c"])
+        install_local.install(backup, self.apps, archive, "d")
+        self.assertEqual(digest(self.apps / NAME), "c")
+        self.assertCountEqual([digest(p) for p in archive.glob("*/" + NAME)], ["b", "d"])
+
+    def test_only_five_finished_runs_and_preview_does_not_delete(self):
+        live = self.root / "checks-live"
+        live.mkdir()
+        for n in range(7):
+            run = self.root / f"checks-{n}"
+            run.mkdir()
+            cleanup.complete(run, "checks")
+        cleanup.prune_runs(self.root, False)
+        self.assertEqual(len(list(self.root.glob("checks-*"))), 8)
+        cleanup.prune_runs(self.root, True)
+        self.assertTrue(live.is_dir())
+        self.assertEqual(len(list(self.root.glob("checks-*"))), 6)
+
+    def test_source_build_failure_removes_extraction(self):
+        with patch.object(archive_source, "archive", side_effect=ValueError("test")):
+            with self.assertRaises(ValueError):
+                archive_source.verify_build(self.root)
+        self.assertFalse(list((self.root / "target").iterdir()))
+
+    def test_aborted_copy_does_not_leave_a_backup(self):
+        archive = self.dist / "rollback"
+        with patch.object(install_local, "verify", side_effect=digest), \
+                patch.object(install_local.subprocess, "run", side_effect=OSError("failed copy")), \
+                self.assertRaises(OSError):
+            install_local.install(build(self.root / "a", "a"), self.apps, archive)
+        self.assertFalse(list(archive.iterdir()))
+        self.assertFalse((self.apps / NAME).exists())
+
+    def test_source_archive_rotation_and_link(self):
+        self.dist.mkdir()
+        for text in ("1", "2", "3"):
+            tmp = self.dist / "source"
+            tmp.write_text(text)
+            tmp.rename(self.dist / f"BASIC-R-source-{cleanup.sha(tmp)[:12]}.tar.gz")
+        link = self.dist / "BASIC-R-source-000000000000.tar.gz"
+        link.symlink_to(self.apps)
+        cleanup.prune_sources(self.dist, True)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(sum(p.is_file() for p in self.dist.iterdir()), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

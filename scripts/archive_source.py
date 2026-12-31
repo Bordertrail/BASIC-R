@@ -1,9 +1,15 @@
 """Archive the reproducible build inputs, including patches and vendor notices."""
+import argparse
 import gzip
 import hashlib
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tarfile
 import tempfile
+
+from cleanup import locked, prune_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRIES = (".gitignore", "Cargo.lock", "Cargo.toml", "LICENSE", "README.md", "crates", "docs",
@@ -45,13 +51,47 @@ def archive(root, destination):
                     raise ValueError(f"Archive verification failed for {path}")
         digest = hashlib.sha256(output.read_bytes()).hexdigest()
         final = destination / f"BASIC-R-source-{digest[:12]}.tar.gz"
-        if final.exists():
-            if final.is_symlink() or final.read_bytes() != output.read_bytes():
-                raise FileExistsError(final)
-        else:
-            final.hardlink_to(output)
+        with locked(destination):
+            if final.exists():
+                if final.is_symlink() or final.read_bytes() != output.read_bytes():
+                    raise FileExistsError(final)
+                final.touch()
+            else:
+                final.hardlink_to(output)
+            prune_sources(destination, True)
         print(f"{len(files)} files verified\n{digest}  {final}")
+        return final
+
+
+def verify_build(root):
+    # Use a private copy of the verified Zig kit when available. Cargo
+    # compiles from the extracted source in a completely separate target.
+    target = root / "target"
+    target.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="from-archive-", dir=target) as tmp:
+        tmp = Path(tmp)
+        source = archive(root, tmp)
+        with tarfile.open(source) as data:
+            data.extractall(tmp, filter="data")
+        project = tmp / "RustWorkbench"
+        cache = root / ".cache"
+        if (cache / "ghostty/.workbench-built").is_file():
+            shutil.copytree(cache / "ghostty", project / ".cache/ghostty",
+                            symlinks=True, ignore=shutil.ignore_patterns(".zig-cache", "zig-pkg"))
+        for spark in cache.glob("Sparkle-*.zip"):
+            (project / ".cache").mkdir(exist_ok=True)
+            shutil.copyfile(spark, project / ".cache" / spark.name)
+        env = dict(os.environ, CARGO_TARGET_DIR=str(project / "target"))
+        for key in ("CARGO_BUILD_BUILD_DIR", "WB_BUNDLE", "WB_ENGINE_PROBE"):
+            env.pop(key, None)
+        subprocess.run(["scripts/installer.sh"], cwd=project, env=env, check=True)
+        print("Source archive build verified")
 
 
 if __name__ == "__main__":
-    archive(ROOT, ROOT / "dist")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-build", action="store_true")
+    if parser.parse_args().verify_build:
+        verify_build(ROOT)
+    else:
+        archive(ROOT, ROOT / "dist" / "sources")

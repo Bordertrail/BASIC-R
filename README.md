@@ -305,11 +305,16 @@ shasum -a 256 BASIC-R.icns BASIC-R.iconset/*.png > BASIC-R.iconset.sha256
 
 Metal 的模块缓存位于 Cargo 构建输出目录。普通打包无需写入用户的 Clang 模块缓存。
 
-使用 `python3 -B scripts/archive_source.py` 可以在 `dist` 生成带校验值前缀的源码压缩包。解压后进入 `RustWorkbench` 目录，按「构建与启动」执行。源码包包含 Cargo 锁文件、Ghostty 补丁、构建脚本、随附依赖及文档。首次构建仍需下载固定版本的外部依赖。测试日志和界面截图留在运行验证的 Mac 上。
+### 构建产物与自动清理
 
-`scripts/package.sh --release` 构建 `dist/release/BASIC-R.app`。执行 `scripts/installer.sh` 在全新的 `target/installer.XXXXXX/` 目录制作并解包检查 `BASIC-R.pkg`，打印校验值和路径。当前为本机临时签名，未公证。构建脚本不会启动系统安装器，也不会替换 BASIC。
+- `scripts/package.sh` 和 `scripts/package.sh --release` 分别生成 `dist/BASIC-R.app` 和 `dist/release/BASIC-R.app`。签名校验通过后才替换原输出，清理交换出来的旧副本。指定 `WB_BUNDLE` 时请使用固定的测试输出路径。
+- `scripts/installer.sh` 在临时目录制作安装包并解包比对。通过检查后将应用和安装包一起发布到 `dist/release-编号/`，打印实际路径。只保留最近两个不同的已验证发布版本。连续打包同一份应用会复用已验证的安装包。脚本不会运行系统安装器。本地签名未公证。
+- `python3 -B scripts/archive_source.py` 生成带校验值的源码包，`dist/sources/` 只保留最近两份。源码包包含依赖锁、补丁、构建脚本、随附依赖和文档。解压后进入 `RustWorkbench` 按「构建与启动」执行。首次构建可能需要联网。
+- `python3 -B scripts/archive_source.py --verify-build` 在临时目录内完成归档、解包、独立 Cargo 编译和安装包验证。可复用本地已构建的 GhosttyKit，完成或报错时自动删除整份工作副本。
+- `scripts/verify.sh` 将日志和可选的 `--screens` 截图放在 `target/checks-*/`，保留最近五轮已结束的验证。自己指定的外部截图目录需自行管理。
+- `python3 -B scripts/cleanup.py` 预览过期产物，追加 `--apply` 执行。脚本按完成标记及校验值识别版本，跳过未登记的历史目录。保留日常增量编译缓存、安装中的应用和个人数据。直接执行 Cargo 命令由 Cargo 管理缓存。
 
-本机候选 70 的[安装包](dist/release-70/BASIC-R.pkg)与当前安装目录一致。候选 69 回退副本保存在 `dist/rollback/build-3sylq9ht/BASIC-R.app`。候选 70 在 `dist/release-70`，仅使用本机临时应用签名，安装包未签名和公证。升级前需保存工作并退出正在运行的 BASIC-R。使用 `python3 -B scripts/check_release.py /Applications/BASIC-R.app` 可以在临时 HOME 下检查安装位置的程序，测试会依次打开普通终端、含中文路径的临时项目和恢复窗口，只请求测试创建的子进程退出。
+使用 `python3 -B scripts/check_release.py /Applications/BASIC-R.app` 可以在临时 HOME 下检查安装位置的程序。测试会依次打开普通终端、含中文路径的临时项目和恢复窗口，只请求测试创建的子进程退出。
 
 复测 Git 键盘导航时，退出 BASIC-R 后运行 `python3 -B scripts/check_git_navigation.py`。脚本将用临时 HOME 和独立仓库启动本机安装版。打开“改动”，用 ↑、↓、Home、End 切换文件，空格勾选或取消。仓库内有同一文件的暂存与未暂存改动、含 Emoji 的文件名、三个提交、分支、标签和一条储藏。完成后用 ⌘Q 退出测试实例。脚本验证引用、索引、工作区文件及失效窗口错误，操作表现和朗读仍需另行核实。测试目录留在 `target/git-navigation-*`。
 
@@ -332,7 +337,7 @@ python3 -B scripts/install_local.py --inspect
 python3 -B scripts/install_local.py --install "/新版本目录/BASIC-R.app" --replace "已核对的当前版本校验值"
 ```
 
-安装工具会检查标识、签名和程序内容。升级成功后，上一版完整应用保存在命令打印的 `dist/rollback/build-…/BASIC-R.app`。回退时再次退出 BASIC-R，使用上一版的保留路径作为 `--install` 参数，用新版本当前的校验值作为 `--replace` 参数。该操作只交换应用，保留配置、工作区记录与用户文件。遇到旧版本无法识别的新格式时，请恢复较新版本。
+安装工具会检查标识、签名和程序内容。升级并复核成功后，在 `dist/rollback/build-…/BASIC-R.app` 保留最近两个不同的旧版本，当前安装版不占用回退名额。打包或测试不会推进安装回退记录。回退时再次退出 BASIC-R，使用上一版的保留路径作为 `--install` 参数，用新版本当前的校验值作为 `--replace` 参数。该操作只交换应用，保留配置、工作区记录与用户文件。遇到旧版本无法识别的新格式时，请恢复较新版本。
 
 在临时目录演练可用 `python3 -B scripts/install_local.py --rehearse "/较早版本/BASIC-R.app" "/候选版本/BASIC-R.app"`，要求两个构建的程序内容不同。直接运行 pkg 走 macOS 系统安装器，不会生成上述回退副本。
 
@@ -401,13 +406,10 @@ target/check-ruler
 |`--surface-pixels`|检查测试终端自身渲染的配色、搜索、选择与网格|
 |`--screens --search`|检查项目搜索弹窗、匹配行消失提示和预览恢复|
 
-矩阵中的 `--runtime-options face` 等标记表示分组名。执行单组或多组时使用 `WB_RUNTIME_GROUPS=face,lines scripts/verify.sh --runtime-options`。合成字体需要将 `synthetic,plain` 按此顺序一起测。核心内部的显示链接、滚动压缩和模糊调用需要单独构建调试副本。先完成正常构建，再于仓库根目录执行以下命令。该操作会使用额外磁盘空间，诊断包只放在 target。
+矩阵中的 `--runtime-options face` 等标记表示分组名。执行单组或多组时使用 `WB_RUNTIME_GROUPS=face,lines scripts/verify.sh --runtime-options`。合成字体需要将 `synthetic,plain` 按此顺序一起测。核心内部的显示链接、滚动压缩和模糊调用需要单独构建调试副本。先完成正常构建，再于仓库根目录执行以下命令。该操作会使用额外磁盘空间，诊断包只放在 target。脚本完成链接后自动删除临时 Zig 源码和编译缓存。
 
 ```sh
-python3 -B scripts/instrument_engine.py >target/engine-build.log &&
-probe=$(awk '/^Probe ready engine-qa-/ {print $3}' target/engine-build.log) &&
-test -n "$probe" &&
-WB_ENGINE_PROBE="$probe" WB_BUNDLE=target/engineQA/BASIC-R.app scripts/package.sh &&
+python3 -B scripts/instrument_engine.py &&
 WB_BUNDLE=target/engineQA/BASIC-R.app WB_RUNTIME_GROUPS=engine python3 -B scripts/check.py --runtime-options
 ```
 

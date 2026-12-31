@@ -7,6 +7,13 @@ zip=.cache/Sparkle-2.9.6.zip
 sum=8d5fb41d960b43f4a68aa14126bf62b098544ec8d191cdcc73eb14e63a8e7606
 cache="$HOME/Library/Caches/org.swift.swiftpm/artifacts/https___github_com_sparkle_project_Sparkle_releases_download_2_9_6_Sparkle_for_Swift_Package_Manager_zip"
 mkdir -p .cache "$app/Contents/Frameworks"
+tmp=""
+stage=""
+cleanup_unpack() {
+    if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
+    if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi
+}
+trap cleanup_unpack EXIT
 if [[ ! -f "$zip" ]]; then
     tmp=$(mktemp .cache/sparkle.XXXXXX)
     if [[ -f "$cache" ]]; then
@@ -24,11 +31,10 @@ framework="$app/Contents/Frameworks/Sparkle.framework"
 ditto "$stage/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$framework"
 codesign --verify --deep --strict "$framework"
 cp "$stage/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE"
-python3 -B - "$stage" "$app/Contents/Info.plist" <<'PYTHON'
-import os, pathlib, plistlib, shutil, sys
+python3 -B - "$app/Contents/Info.plist" <<'PYTHON'
+import os, pathlib, plistlib, sys
 from scripts.bundle import update_settings
-shutil.rmtree(sys.argv[1])
-path = pathlib.Path(sys.argv[2])
+path = pathlib.Path(sys.argv[1])
 info = plistlib.loads(path.read_bytes())
 info.update(update_settings(os.environ))
 path.write_bytes(plistlib.dumps(info))

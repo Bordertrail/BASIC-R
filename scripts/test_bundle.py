@@ -34,7 +34,7 @@ class PublishTest(unittest.TestCase):
         self.assertTrue((self.output / "obsolete").is_file())
         bundle.publish(self.output, second)
         self.assertFalse((self.output / "obsolete").exists())
-        self.assertEqual((second / "obsolete").read_text(), "first")
+        self.assertFalse(second.parent.exists())
         self.assertEqual((self.output / "new").read_text(), "second")
 
     def test_refuse_link_and_foreign_destination(self):

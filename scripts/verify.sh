@@ -4,11 +4,19 @@ cd "$(dirname "$0")/.."
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-16.4.app ]]; then
     export DEVELOPER_DIR=/Applications/Xcode-16.4.app/Contents/Developer
 fi
+mkdir -p target
+run=$(mktemp -d "$PWD/target/checks-XXXXXX")
+finish_checks() {
+    rm -rf -- "$run/helpers"
+    python3 -B scripts/cleanup.py --finish-run "$run"
+}
+trap finish_checks EXIT
+exec > >(tee "$run/verify.log") 2>&1
 if [[ "${1:-}" == --screens ]]; then
-    mkdir -p target
-    WB_SCREENSHOTS="$(mktemp -d "$PWD/target/window-shots.XXXXXX")"
+    WB_SCREENSHOTS="$run/screenshots"
+    mkdir "$WB_SCREENSHOTS"
     export WB_SCREENSHOTS
-    export WB_BUNDLE="$(dirname "$WB_SCREENSHOTS")/screens/BASIC-R.app"
+    export WB_BUNDLE="$PWD/target/screens/BASIC-R.app"
     printf 'Window snapshots %s\n' "$WB_SCREENSHOTS"
     shift
     if [[ $# == 0 ]]; then set -- --editing; fi
@@ -19,7 +27,8 @@ python3 -B scripts/test_menus.py
 python3 -B scripts/test_intents.py "${WB_BUNDLE:-dist/BASIC-R.app}"
 WB_BUNDLE="${WB_BUNDLE:-dist/BASIC-R.app}" python3 -B scripts/test_updates.py
 bash scripts/test_pasteboard.sh
-ruler_dir=$(mktemp -d "$PWD/target/ruler.XXXXXX")
+ruler_dir="$run/helpers"
+mkdir "$ruler_dir"
 xcrun clang -fobjc-arc -Wall -Werror -framework AppKit scripts/test_ruler.m -o "$ruler_dir/check"
 "$ruler_dir/check"
 xcrun clang -fobjc-arc -Wall -Werror -framework AppKit -framework IOSurface -framework QuartzCore scripts/test_overview_thumbnail.m -o "$ruler_dir/overview-thumbnail"
@@ -36,6 +45,7 @@ xcrun clang -fobjc-arc -Wall -Werror -framework AppKit scripts/test_tooltip.m -o
 "$ruler_dir/tooltip"
 python3 scripts/config-matrix.py
 python3 -B scripts/test_bundle.py
+python3 -B scripts/test_cleanup.py
 python3 -B scripts/test_startup.py
 python3 -B scripts/test_release.py
 python3 -B scripts/test_cli.py

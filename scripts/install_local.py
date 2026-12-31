@@ -1,7 +1,7 @@
 """Install a locally built BASIC-R release or rehearse an upgrade offline.
 
 The destination name is fixed. No installer scripts run, no configuration is
-migrated, and this tool never quits an app or deletes a displaced build.
+migrated, and this tool never quits an app. Keep two verified prior builds.
 """
 import argparse
 import ctypes
@@ -9,10 +9,12 @@ import hashlib
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import tempfile
 
 from bundle import NAME, check_identity
+from cleanup import complete, locked, prune_apps
 
 APPLICATIONS = Path("/Applications")
 ARCHIVE = Path(__file__).resolve().parents[1] / "dist" / "rollback"
@@ -71,6 +73,11 @@ def require_stopped(target):
 
 
 def install(source, applications, archive, expected=None):
+    with locked(archive.parent):
+        return _install(source, applications, archive, expected)
+
+
+def _install(source, applications, archive, expected):
     target = applications / NAME
     if applications.is_symlink() or not applications.is_dir() or target.is_symlink():
         raise ValueError("Refusing a redirected application path")
@@ -92,16 +99,21 @@ def install(source, applications, archive, expected=None):
         raise ValueError("The local archive and /Applications must be on the same volume")
     transaction = Path(tempfile.mkdtemp(dir=archive, prefix="build-"))
     staged = transaction / NAME
-    subprocess.run(["/usr/bin/ditto", str(source), str(staged)], check=True)
-    candidate = identity(staged)
-    if verify(staged) != wanted:
-        raise RuntimeError(f"Staged build does not match source at {staged}")
-    require_stopped(target)
-    replace = expected is not None
-    if replace and (verify(target) != expected or identity(target) != current):
-        raise RuntimeError("Destination changed during staging")
-    if identity(staged) != candidate:
-        raise RuntimeError("Staged app was replaced")
+    try:
+        subprocess.run(["/usr/bin/ditto", str(source), str(staged)], check=True)
+        candidate = identity(staged)
+        if verify(staged) != wanted:
+            raise RuntimeError(f"Staged build does not match source at {staged}")
+        require_stopped(target)
+        replace = expected is not None
+        if replace and (verify(target) != expected or identity(target) != current):
+            raise RuntimeError("Destination changed during staging")
+        if identity(staged) != candidate:
+            raise RuntimeError("Staged app was replaced")
+    except Exception:
+        # No swap has been attempted. This is only the failed copy.
+        shutil.rmtree(transaction)
+        raise
     move(staged, target, replace)
     try:
         if (identity(target) != candidate or verify(target) != wanted
@@ -116,6 +128,11 @@ def install(source, applications, archive, expected=None):
         raise
     if not replace:
         transaction.rmdir()
+    else:
+        # Failed or interrupted transactions have no completion marker.
+        # They never evict a known good rollback.
+        complete(transaction, expected)
+        prune_apps(archive, False, verify, True, current=wanted)
     return wanted, staged if replace else None
 
 
