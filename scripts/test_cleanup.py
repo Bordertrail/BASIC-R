@@ -209,7 +209,8 @@ class Retention(unittest.TestCase):
                      "target/git-navigation-abcd1234", "target/tile-host.HiJ123", "target/pasteboard.123456",
                      "target/engine-qa-11223344", ".cache/engine.A1B2C3", "dist/.basic-r-build-abc123_x",
                      "dist/release/.basic-r-build-abcdef12", "target/metrics/.basic-r-build-abcdef12",
-                     "target/engineQA/.basic-r-build-abcdef12", "dist/sources/.basic-r-source-xy1234_a"):
+                     "target/engineQA/.basic-r-build-abcdef12", "dist/sources/.basic-r-source-xy1234_a",
+                     "dist/rollback/build-abcdefgh"):
             with self.subTest(path=path):
                 folder = self.root / path
                 folder.mkdir(parents=True, mode=0o700)
@@ -285,6 +286,40 @@ class Retention(unittest.TestCase):
             install_local.install(build(self.root / "a", "a"), self.apps, archive)
         self.assertFalse(list(archive.iterdir()))
         self.assertFalse((self.apps / NAME).exists())
+
+    def test_interrupted_install_only_reaps_a_pre_swap_copy(self):
+        target = build(self.apps, "old")
+        source = build(self.root / "candidate", "new")
+        archive = self.dist / "rollback"
+        # Exercise ditto and the real directory swap. Stop the child during
+        # verification on either side of the swap, without unwinding Python.
+        child = """
+import os, sys, install_local
+from pathlib import Path
+source, apps, archive = map(Path, sys.argv[1:4])
+def verify(app):
+    value = install_local.binary_path(app).read_text()
+    if value == 'new' and app != source and (app.parent == apps) == (sys.argv[4] == 'after'):
+        os._exit(37)
+    return value
+install_local.verify = verify
+install_local.install(source, apps, archive, 'old')
+"""
+        for phase in ("before", "after"):
+            with self.subTest(phase=phase):
+                run = subprocess.run([sys.executable, "-B", "-c", child, source, self.apps, archive, phase],
+                                     cwd=Path(__file__).parent, timeout=15)
+                self.assertEqual(run.returncode, 37)
+                copy, = archive.glob("build-*/" + NAME)
+                self.assertEqual(digest(copy), "new" if phase == "before" else "old")
+                cleanup.prune_intermediates(self.root, True)
+                self.assertEqual(digest(source), "new")
+                if phase == "before":
+                    self.assertEqual(digest(target), "old")
+                    self.assertEqual(list(archive.iterdir()), [])
+                else:
+                    self.assertEqual(digest(target), "new")
+                    self.assertEqual(digest(copy), "old")
 
     def test_source_archive_rotation_and_link(self):
         self.dist.mkdir()

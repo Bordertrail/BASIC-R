@@ -177,6 +177,7 @@ class LocalInstallTest(unittest.TestCase):
         with patch.object(install_local, "verify", inspect), self.assertRaises(FileExistsError):
             self.install(self.new)
         self.assertEqual(self.read(self.target), "old")
+        self.assertEqual(list(self.backups.iterdir()), [])
 
 
 class UpdateFeeds(unittest.TestCase):

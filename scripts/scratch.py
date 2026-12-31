@@ -21,6 +21,7 @@ PARENTS = {
                r"|(?:engine-qa-|from-archive-|git-navigation-)[a-z0-9_]{8})"),
     ".cache": r"engine\.[a-zA-Z0-9]{6}",
     "dist/sources": r"\.basic-r-source-[a-z0-9_]{8}",
+    "dist/rollback": r"build-[a-z0-9_]{8}",
     **{directory: BUILDS for directory in ("dist", "dist/release", "target/metrics", "target/engineQA")},
 }
 

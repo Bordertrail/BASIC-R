@@ -15,6 +15,7 @@ import tempfile
 
 from bundle import NAME, check_identity
 from cleanup import complete, locked, retain_versions
+import scratch
 
 APPLICATIONS = Path("/Applications")
 ARCHIVE = Path(__file__).resolve().parents[1] / "dist" / "rollback"
@@ -100,21 +101,33 @@ def _install(source, applications, archive, expected):
     transaction = Path(tempfile.mkdtemp(dir=archive, prefix="build-"))
     staged = transaction / NAME
     try:
-        subprocess.run(["/usr/bin/ditto", str(source), str(staged)], check=True)
-        candidate = identity(staged)
-        if verify(staged) != wanted:
-            raise RuntimeError(f"Staged build does not match source at {staged}")
-        require_stopped(target)
-        replace = expected is not None
-        if replace and (verify(target) != expected or identity(target) != current):
-            raise RuntimeError("Destination changed during staging")
-        if identity(staged) != candidate:
-            raise RuntimeError("Staged app was replaced")
+        with (transaction / scratch.MARK).open("xb") as lease:
+            scratch.register(transaction, lease.fileno())
+            subprocess.run(["/usr/bin/ditto", str(source), str(staged)], check=True,
+                           pass_fds=(lease.fileno(),))
+            candidate = identity(staged)
+            if verify(staged) != wanted:
+                raise RuntimeError(f"Staged build does not match source at {staged}")
+            require_stopped(target)
+            replace = expected is not None
+            if replace and (verify(target) != expected or identity(target) != current):
+                raise RuntimeError("Destination changed during staging")
+            if identity(staged) != candidate:
+                raise RuntimeError("Staged app was replaced")
+            # Disarm scratch cleanup while still locked. After the swap this
+            # directory can contain the only copy of the previous installation.
+            (transaction / scratch.MARK).unlink()
     except Exception:
         # No swap has been attempted. This is only the failed copy.
         shutil.rmtree(transaction)
         raise
-    move(staged, target, replace)
+    try:
+        move(staged, target, replace)
+    except OSError:
+        # RENAME_EXCL can fail if another app arrived during the first copy.
+        if staged.exists() and identity(staged) == candidate:
+            shutil.rmtree(transaction)
+        raise
     try:
         if (identity(target) != candidate or verify(target) != wanted
                 or (replace and (identity(staged) != current or verify(staged) != expected))):
