@@ -16,10 +16,17 @@ import install_local
 import scratch
 import update_fixture
 from bundle import NAME
-from window_session import capture_group, git_window_timeout, window_session
+from window_session import capture_group, failure_detail, git_window_timeout, window_session
 
 
 class WindowCaptures(unittest.TestCase):
+    def test_missing_image_includes_failed_step_without_private_text(self):
+        self.assertEqual(failure_detail("Drag fixture timeout step=5 active=false error=private\n"
+                                        "M0 created=2 released=2 remaining=0"),
+                         " (Drag fixture timeout step=5 active=false)")
+        self.assertEqual(failure_detail("Split failed step=73"), " (Split failed step=73)")
+        self.assertEqual(failure_detail("Service timeout recovered=true\nSnapshot service-timeout"), "")
+
     def test_foreground_timeout_identifies_last_matching_sample(self):
         active = "Git switch n=8 retry=0 active=true loading=false repo=true"
         lost = "Git switch n=9 retry=60 active=false loading=false"

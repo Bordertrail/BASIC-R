@@ -21,6 +21,18 @@ def git_window_timeout(output):
     return f"{failure[0]} ({samples[-1]})" if samples else failure[0]
 
 
+def failure_detail(output):
+    """Attach a failed step to a downstream PID, capture or marker error."""
+    for line in reversed(output.splitlines()):
+        # Limit the description to the probe state, not the document or error text.
+        step = re.match(r"^[A-Za-z -]+ (?:timeout|timed out|failed) step=\d+(?: active=(?:true|false))?", line)
+        if step:
+            return f" ({step[0]})"
+        if re.search(r"valid=false|Window style (?:step|menus)|Assertion failed", line, re.I):
+            return f" ({line[:160]})"
+    return ""
+
+
 def capture_group(options):
     """Return the producer of the snapshots for one --all probe, if any."""
     if options.get("parent_sheet"):

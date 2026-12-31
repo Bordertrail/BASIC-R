@@ -16,7 +16,7 @@ import re
 import subprocess
 import tempfile
 import time
-from window_session import capture_group, git_window_timeout, window_session
+from window_session import capture_group, failure_detail, git_window_timeout, window_session
 
 app = Path(os.environ.get("WB_BUNDLE", "dist/BASIC-R.app")).resolve()
 exe = app / "Contents/MacOS/BASIC-R"
@@ -713,8 +713,7 @@ child.on('exit', (code) => process.exit(code ?? 1));
         if child_launcher and len(groups)!=2:
             raise WindowFailure(f"Unexpected npm foreground group count {len(groups)}")
         if len(pids) < (count-1 if mode=="--bulk-check" and not args.scroll_layout else count):
-            reason = next((line for line in reversed(output.splitlines()) if re.search(r"failed step=|timed out|timeout|valid=false|Window style (?:step|menus)|Assertion failed",line,re.I)),None)
-            detail = f" ({reason})" if reason else ""
+            detail = failure_detail(output)
             raise WindowFailure(f"{mode} sampled {len(pids)} foreground PIDs, expected {count}{detail}")
         if splits and env.get("WB_SCREENSHOTS") and "Split pixels ready=1 " not in output:
             raise WindowFailure("Split divider or inactive overlay missing from composed window")
@@ -838,7 +837,7 @@ child.on('exit', (code) => process.exit(code ?? 1));
             for label in sorted(expected):
                 path = Path(env["WB_SCREENSHOTS"]) / (label + ".png")
                 if not path.is_file() or path.stat().st_size < 1024:
-                    raise WindowFailure(f"Missing window image {label}")
+                    raise WindowFailure(f"Missing window image {label}{failure_detail(output)}")
                 digest = hashlib.sha256(path.read_bytes()).digest()
                 if digest in frames:
                     raise WindowFailure(f"Duplicate window image {frames[digest]} and {label}")
@@ -856,7 +855,7 @@ child.on('exit', (code) => process.exit(code ?? 1));
             final=["Position interrupt ready"]
         for marker in [*markers,*final]:
             if marker not in output:
-                raise WindowFailure(f"{mode} missing {marker}")
+                raise WindowFailure(f"{mode} missing {marker}{failure_detail(output)}")
         if catalog:
             primary=project.resolve()
             one=primary/"子项目"
