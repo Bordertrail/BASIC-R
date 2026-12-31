@@ -17,12 +17,20 @@ class RuntimeFrames(unittest.TestCase):
         cases = [("nofocus", None)]
         frames = [f"Runtime sample i=0 step={step} data={[0]*12} grid={[0]*4}\n"
                   for step in range(1, 5)]
+        complete = "Runtime profiles complete count=1\n"
+
         def failure(lines):
             return runtime_profiles.validate(Path("."), cases, "".join(lines))[0]
+
         self.assertIn("nofocus", failure(frames[:3]))
         self.assertIn("duplicate runtime sample", failure(frames + frames[:1]))
+        self.assertIn("unexpected runtime profile", failure(frames + [frames[0].replace("i=0", "i=1")]))
         self.assertIn("completion", failure(frames))
         self.assertIn("completion", failure(frames + ["Runtime profiles complete count=10\n"]))
+        self.assertIn("completion", failure(frames + [complete, complete]))
+        self.assertIn("completion", failure(frames + [complete, "Runtime profiles complete count=10\n"]))
+        self.assertIn("malformed", failure(frames + ["Runtime sample i=0 step=1 data=\n", complete]))
+        self.assertIn("invalid runtime sample", failure([frames[0].replace("grid=[0", "grid=[?")]))
         self.assertIn("shape", failure([frames[0].replace("grid=[0, ", "grid=[")]))
 
 

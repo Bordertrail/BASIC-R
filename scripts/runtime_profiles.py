@@ -224,7 +224,14 @@ input = raw:print V7; print -r -- "$GHOSTTY_SHELL_FEATURES/${{+functions[_ghostt
 cold={}
 def validate(project,cases,output):
     frames={}
-    for index,step,values,grid in re.findall(r"^Runtime sample i=(\d+) step=(\d+) data=(\[.*?\]) grid=(\[.*?\])",output,re.M):
+    lines = output.splitlines()
+    for line in lines:
+        if not line.startswith("Runtime sample "):
+            continue
+        match = re.fullmatch(r"Runtime sample i=(\d+) step=(\d+) data=(\[.*?\]) grid=(\[.*?\])", line)
+        if not match:
+            return ["malformed runtime sample"]
+        index, step, values, grid = match.groups()
         row = frames.setdefault(int(index), {})
         if int(step) in row:
             return [f"duplicate runtime sample i={index} step={step}"]
@@ -244,7 +251,8 @@ def validate(project,cases,output):
             return [f"incomplete runtime frames for {name} i={i} steps={steps}"]
     if set(frames) != set(range(len(cases))):
         return ["unexpected runtime profile"]
-    if output.splitlines().count(f"Runtime profiles complete count={len(cases)}") != 1:
+    completions = [line for line in lines if line.startswith("Runtime profiles complete")]
+    if completions != [f"Runtime profiles complete count={len(cases)}"]:
         return ["missing or duplicate runtime completion"]
     rgb=b"\x1b]10;rgb:eeee/eeee/eeee\x07"
     responses={
