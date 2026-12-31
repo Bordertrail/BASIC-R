@@ -310,11 +310,12 @@ impl Repository {
                 },
                 |out| &out.0,
             )?;
+            let display = (!binary).then(|| file::FileDiff::from_bytes(&bytes));
             versions[stage] = Some(Version {
-                text: (!binary).then(|| {
-                    String::from_utf8_lossy(&bytes[..bytes.len().min(PREVIEW)]).replace('\0', "�")
-                }),
-                truncated: bytes.len() > PREVIEW,
+                truncated: display
+                    .as_ref()
+                    .map_or(bytes.len() > PREVIEW, |v| v.truncated),
+                text: display.map(|v| v.text),
             });
         }
         Ok(versions)

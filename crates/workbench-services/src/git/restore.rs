@@ -198,8 +198,10 @@ impl Repository {
             )?
             .0
         };
-        let truncated = raw.len() > PREVIEW;
-        let mut text = String::from_utf8_lossy(&raw[..raw.len().min(PREVIEW)]).into_owned();
+        let file::FileDiff {
+            mut text,
+            truncated,
+        } = file::FileDiff::from_bytes(&raw);
         if truncated {
             text.push_str("\n… 差异预览已截断");
         }

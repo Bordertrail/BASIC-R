@@ -297,8 +297,11 @@ pub struct Preview {
     digest: [u8; 32],
 }
 fn preview_text(raw: &[u8]) -> String {
-    let mut text = String::from_utf8_lossy(&raw[..raw.len().min(PREVIEW)]).into_owned();
-    if raw.len() > PREVIEW {
+    let file::FileDiff {
+        mut text,
+        truncated,
+    } = file::FileDiff::from_bytes(raw);
+    if truncated {
         text.push_str("\n… 差异预览已截断");
     }
     text

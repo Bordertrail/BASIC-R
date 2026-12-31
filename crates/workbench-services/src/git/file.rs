@@ -314,8 +314,23 @@ impl File {
 
 impl FileDiff {
     pub(super) fn from_bytes(bytes: &[u8]) -> Self {
-        let mut text =
-            String::from_utf8_lossy(&bytes[..bytes.len().min(PREVIEW)]).replace('\0', "�");
+        // Git readers keep only one extra byte. It can be a continuation
+        // byte, so decoding even that extra byte can invent a replacement
+        // character at the cutoff. Discard only the incomplete final scalar.
+        let mut prefix = &bytes[..bytes.len().min(PREVIEW)];
+        if bytes.len() > PREVIEW {
+            let tail = prefix.len() - 3;
+            if let Some(i) = prefix[tail..].iter().rposition(|b| b & 0xc0 != 0x80)
+                && let Err(error) = std::str::from_utf8(&prefix[tail + i..])
+                && error.error_len().is_none()
+            {
+                prefix = &prefix[..tail + i];
+            }
+        }
+        let mut text = String::from_utf8_lossy(prefix).into_owned();
+        if text.contains('\0') {
+            text = text.replace('\0', "�");
+        }
         let truncated = bytes.len() > PREVIEW || text.len() > PREVIEW;
         text.truncate(text.floor_char_boundary(PREVIEW));
         Self { text, truncated }

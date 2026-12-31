@@ -259,3 +259,38 @@ fn switching_git_rows_interrupts_running_inspectors_without_touching_the_index()
     );
     Ok(())
 }
+
+#[test]
+fn preview_boundary_never_introduces_an_invalid_scalar() {
+    for scalar in ["é", "界", "😀"] {
+        for keep in 0..=scalar.len() {
+            let mut bytes = vec![b'x'; PREVIEW - keep];
+            bytes.extend(scalar.as_bytes());
+            bytes.push(b'!');
+            // A large diff only retains PREVIEW + 1 bytes, even in the
+            // middle of a four-byte scalar. Keep a whole character if it fits.
+            bytes.truncate(PREVIEW + 1);
+            let diff = file::FileDiff::from_bytes(&bytes);
+            assert!(diff.truncated);
+            assert_eq!(
+                diff.text.len(),
+                if keep == scalar.len() {
+                    PREVIEW
+                } else {
+                    PREVIEW - keep
+                }
+            );
+            assert!(!diff.text.contains('�'));
+            assert_eq!(diff.text.ends_with(scalar), keep == scalar.len());
+            assert_eq!(
+                preview_text(&bytes),
+                format!("{}\n… 差异预览已截断", diff.text)
+            );
+        }
+    }
+    let invalid = file::FileDiff::from_bytes(&[0xff, 0, 0xe4]);
+    assert_eq!(invalid.text, "���");
+    assert!(!invalid.truncated);
+    let expanded = file::FileDiff::from_bytes(&vec![0xff; PREVIEW]);
+    assert!(expanded.truncated && expanded.text.len() <= PREVIEW);
+}
