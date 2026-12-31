@@ -542,6 +542,17 @@ install_local.install(source, apps, archive, 'old')
         self.assertEqual((app / "note").read_text(), "preserve")
         self.assertEqual(marker.read_bytes(), digest)
 
+    def test_rollback_window_session_protects_both_inputs_until_exit(self):
+        paths = list(cleanup.development_outputs(self.root))[:3]
+        first, second, other = map(self.development_app, paths)
+        binary = install_local.binary_path
+        with window_session(binary(first), self.root, related=(binary(second),)):
+            cleanup.prune_intermediates(self.root, True)
+            self.assertTrue(first.exists() and second.exists())
+            self.assertFalse(other.exists())
+        cleanup.prune_intermediates(self.root, True)
+        self.assertFalse(first.exists() or second.exists())
+
     def test_never_clean_untracked_running_or_changed_bundles(self):
         apps = [self.development_app(p) for p in cleanup.development_outputs(self.root)]
         (apps[0] / "notes").write_text("private addition")

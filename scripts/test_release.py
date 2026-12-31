@@ -20,6 +20,51 @@ class WindowDiagnostics(unittest.TestCase):
         release.check_window_log(b"WARN  skipping duplicate font\nRelease requested quit\n")
 
 
+class RollbackChecks(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state = self.root / "workspaces.json"
+        self.state.write_bytes(b'{"browsers":{"project":{"terminal":5}}}')
+        self.checkpoint = self.root / "workspaces.last-good.json"
+
+    def test_rollback_requires_distinct_builds_before_installation(self):
+        with patch.object(release, "verify", return_value="same"), patch.object(release, "install") as install:
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                release.check_rollback(None, self.root / "project", "early", "latest")
+            install.assert_not_called()
+
+    def test_reopen_does_not_recreate_or_overwrite_settings(self):
+        config = self.root / "Library/Application Support/dev.rustworkbench.app/config.ghostty"
+        args = (None, self.root / "app", self.root, self.root / "project", "reopen")
+        with self.assertRaises(FileNotFoundError):
+            release.run(*args)
+        config.write_bytes(b"unexpected")
+        with self.assertRaisesRegex(RuntimeError, "Configuration changed"):
+            release.run(*args)
+        self.assertEqual(config.read_bytes(), b"unexpected")
+
+    def test_previous_release_may_lack_checkpoint_but_must_retain_selection(self):
+        release.check_restored_state(self.state, "project", 5)
+        with self.assertRaisesRegex(RuntimeError, "Selected tab"):
+            release.check_restored_state(self.state, "project", 0)
+
+    def test_checkpoint_must_be_current_and_independent(self):
+        args = (self.state, "project", 5, self.checkpoint)
+        with self.assertRaises(FileNotFoundError):
+            release.check_restored_state(*args)
+        self.checkpoint.hardlink_to(self.state)
+        with self.assertRaisesRegex(RuntimeError, "checkpoint"):
+            release.check_restored_state(*args)
+        self.checkpoint.unlink()
+        self.checkpoint.write_bytes(b"stale")
+        with self.assertRaisesRegex(RuntimeError, "checkpoint"):
+            release.check_restored_state(*args)
+        self.checkpoint.write_bytes(self.state.read_bytes())
+        release.check_restored_state(*args)
+
+
 class SoakRecords(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

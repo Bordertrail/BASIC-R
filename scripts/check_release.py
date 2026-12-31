@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-from install_local import verify, binary_path
+from install_local import NAME, binary_path, install, verify
 from window_session import window_session
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +95,7 @@ def verify_terminals(home, app, folders, seconds):
           f"lines={sum(counts)*32} remaining=0", flush=True)
 
 
-def run(driver, app, home, project, kind, seconds=0):
+def run(driver, app, home, project, kind, seconds=0, *, selected=0):
     binary = binary_path(app)
     resources = app / "Contents/Resources/ghostty"
     prefix = home / "Library/Application Support/dev.rustworkbench.app"
@@ -104,7 +104,12 @@ def run(driver, app, home, project, kind, seconds=0):
     config = prefix / "config.ghostty"
     settings = ("confirm-close-surface = false\nquit-after-last-window-closed = false\n"
                 "window-save-state = never\nenv = ISOLATED_BASIC_R=本机测试\n")
-    config.write_text(settings)
+    if kind == "reopen":
+        # Do not repair the very file whose survival we want to check.
+        if config.read_bytes() != settings.encode():
+            raise RuntimeError("Configuration changed before reopening the project")
+    else:
+        config.write_text(settings)
     marker = home / "started"
     # A project Shell is selected even after a desktop restart. Do not
     # provision Codex tabs or read the user's shell startup files.
@@ -140,7 +145,7 @@ def run(driver, app, home, project, kind, seconds=0):
         if kind == "project":
             args = [str(project)]
             state.write_text(json.dumps(dict(version=1, layouts={}, recent=[str(project)],
-                browsers={str(project): dict(opened="文档.md", recent=["文档.md"],
+                browsers={str(project): dict(opened="文档.md", recent=["文档.md"], terminal=selected,
                     terminals=[dict(id=i, directory=str(folder), codex=False)
                                for i, folder in enumerate(folders)])})))
     print(f"Launching {kind} in fresh child", flush=True)
@@ -179,11 +184,72 @@ def run(driver, app, home, project, kind, seconds=0):
     print(f"Release {kind} tty=true resources=true config=true clean_exit=true", flush=True)
 
 
+def check_restored_state(state, project, selected, checkpoint=None):
+    contents = state.read_bytes()
+    active = json.loads(contents)["browsers"][str(project)]["terminal"]
+    if active != selected:
+        raise RuntimeError(f"Selected tab changed: {selected} -> {active}")
+    if checkpoint is not None and (checkpoint.samefile(state) or checkpoint.read_bytes() != contents):
+        raise RuntimeError("Candidate failed to preserve a separate workspace checkpoint")
+
+
+def check_rollback(driver, project, previous, candidate):
+    """Run both releases twice, reusing only the test workspace and the actual rollback."""
+    sources = (previous, candidate)
+    digests = tuple(map(verify, sources))
+    if digests[0] == digests[1]:
+        raise ValueError("A rollback needs two distinct releases")
+    base = project.parent
+    apps = base / "Applications"
+    apps.mkdir()
+    target = apps / NAME
+    marker = apps / "BASIC.app" / "untouched"
+    marker.parent.mkdir()
+    marker.write_bytes(b"original")
+    document = project / "文档.md"
+    text = document.read_bytes()
+    archive = base / "dist/rollback"
+    home = base / "workspace"
+    data = home / "Library/Application Support/dev.rustworkbench.app"
+    state = data / "workspaces.json"
+    checkpoint = data / "workspaces.last-good.json"
+
+    def profile():
+        return tuple(p.read_bytes() if p.exists() else None
+                     for p in (state, checkpoint, data / "config.ghostty"))
+
+    installed = backup = None
+    selected = 5  # Defaulting to the first tab must not look like successful restoration.
+    for step, index in enumerate((0, 1, 0, 1), 1):
+        source = sources[index] if step <= 2 else backup
+        before = profile()
+        installed, backup = install(source, apps, archive, installed)
+        if installed != digests[index] or verify(target) != installed or before != profile():
+            raise RuntimeError(f"Unexpected build or profile change at install {step}")
+        copies = list(archive.glob("build-*/" + NAME))
+        if step == 1:
+            if copies or backup is not None:
+                raise RuntimeError("Unexpected backup on first installation")
+        elif copies != [backup] or verify(backup) != digests[1 - index]:
+            raise RuntimeError(f"Expected exactly one usable rollback at install {step}")
+        run(driver, target, home, project, "project" if step == 1 else "reopen", 6, selected=selected)
+        check_restored_state(state, project, selected, checkpoint if index == 1 else None)
+        if (marker.read_bytes() != b"original" or document.read_bytes() != text
+                or verify(target) != installed or any(data.glob("recovery-*"))):
+            raise RuntimeError(f"Workspace, document or application changed at launch {step}")
+        print(f"Rollback launch {step}: tabs=8 selected={selected} build={installed[:12]}", flush=True)
+    if tuple(map(verify, sources)) != digests:
+        raise RuntimeError("Source releases changed during rollback tests")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path)
-    parser.add_argument("--soak", type=int, default=0, metavar="SECONDS",
-                        help="exercise eight independent project PTYs and verify them again after relaunch")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--soak", type=int, default=0, metavar="SECONDS",
+                      help="exercise eight independent project PTYs and verify them again after relaunch")
+    mode.add_argument("--rollback-from", type=Path, metavar="PREVIOUS",
+                      help="install, upgrade, roll back and upgrade again in a temporary Applications folder")
     args = parser.parse_args()
     if args.soak and not 5 <= args.soak <= 86400:
         parser.error("--soak requires a duration from 5 to 86400 seconds")
@@ -197,8 +263,14 @@ def main():
         project = base / "测试 项目😀"
         project.mkdir()
         document = project / "文档.md"
-        contents = "# 安装验证\n中文与 Emoji 🎉\n"
+        contents = "# 安装验证\n中文、组合 e\u0301 与 Emoji 🎉\n"
         document.write_text(contents)
+        if args.rollback_from:
+            previous = args.rollback_from.absolute()
+            with window_session(binary_path(app), related=(binary_path(previous),)):
+                check_rollback(driver, project, previous, app)
+            print("Release upgrade, rollback and second upgrade verified", flush=True)
+            return
         with window_session(binary_path(app)):
             for kind in ("ordinary", "project", "reopen"):
                 if verify(app) != digest:

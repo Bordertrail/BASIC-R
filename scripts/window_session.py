@@ -62,13 +62,14 @@ def capture_group(options):
     return "files" if options.get("file_ui") else None
 
 
-def window_session(executable, root=ROOT):
+def window_session(executable, root=ROOT, *, related=()):
     # Coordinate acquisition with publication and cleanup. lsof observes the
     # open file while the suite waits for focus and when no child is running.
     # Never hold the publication lock while waiting for a different suite.
     with ExitStack() as session:
         with locked(root / "dist"):
-            session.enter_context(executable.open("rb"))
+            for path in (executable, *related):
+                session.enter_context(path.open("rb"))
         target = root / "target"
         target.mkdir(exist_ok=True)
         lock = session.enter_context((target / ".window-tests.lock").open("a"))
