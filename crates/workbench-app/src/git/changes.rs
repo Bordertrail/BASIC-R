@@ -180,6 +180,7 @@ fn batch_label(staged: bool, n: usize) -> String {
     }
 }
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(crate) fn change_probe(&self, checked: bool) -> bool {
         let g = &self.git;
         g.repo

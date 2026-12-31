@@ -62,6 +62,7 @@ impl RoundHost {
     }
 }
 impl Round {
+    #[cfg(debug_assertions)]
     pub(crate) fn ready(&self, cx: &mut App) -> bool {
         self.host.as_ref().is_some_and(|f| {
             f.handle
@@ -100,6 +101,7 @@ impl Round {
             self.responding = false;
         }
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn answer_prompt(&mut self, accepted: bool, cx: &mut App) -> bool {
         #[cfg(debug_assertions)]
         {
@@ -189,6 +191,7 @@ impl Round {
 }
 
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(crate) fn capture_round(&self, label: &std::ffi::CStr, cx: &mut App) {
         if let Some(f) = &self.round.host {
             let _ = f.handle.update(cx, |_, w, cx| {

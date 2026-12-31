@@ -142,6 +142,7 @@ impl Sync {
 }
 impl Workbench {
     #[cfg(not(debug_assertions))]
+    #[cfg(debug_assertions)]
     pub(crate) fn check_remote_step(
         &mut self,
         _: u32,

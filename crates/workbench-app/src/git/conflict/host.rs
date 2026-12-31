@@ -160,6 +160,7 @@ impl ConflictSheet {
                 .unwrap_or(false)
         })
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn probe_dividers(&self, step: u32, cx: &mut App) -> bool {
         self.host.as_ref().is_some_and(|f| {
             f.handle
@@ -170,6 +171,7 @@ impl ConflictSheet {
                 .unwrap_or(false)
         })
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn editor_text(&self) -> Option<String> {
         self.host.as_ref()?.editor.text()
     }
@@ -259,6 +261,7 @@ impl ConflictSheet {
     }
 }
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(crate) fn capture_conflict(&self, label: &std::ffi::CStr, cx: &mut App) {
         if let Some(f) = &self.conflict.host {
             let _ = f.handle.update(cx, |_, w, cx| {

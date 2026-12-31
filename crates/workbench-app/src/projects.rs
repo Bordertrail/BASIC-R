@@ -173,6 +173,7 @@ impl Workbench {
         }
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn check_windows(&mut self, step: u32, w: &mut Window, cx: &mut Context<Self>) {
         let first = c"first-window";
         let second = c"second-window";

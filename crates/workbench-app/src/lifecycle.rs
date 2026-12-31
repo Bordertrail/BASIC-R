@@ -98,6 +98,7 @@ pub(super) fn install(engine: &Engine, mode: Mode, cx: &mut App) {
 }
 
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(super) fn dock_check(&self, step: u32, w: &mut Window, cx: &mut Context<Self>) {
         if step != 5 {
             return;

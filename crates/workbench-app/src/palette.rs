@@ -183,6 +183,7 @@ fn palette_color_distance() {
     assert!(color_score(0, &[0x600000]) > color_score(0, &[0x006000]));
 }
 impl Palette {
+    #[cfg(debug_assertions)]
     pub(super) fn single_jump_to(&self, target: &FocusHandle, name: &str) -> bool {
         let [i] = self.rows.as_slice() else {
             return false;

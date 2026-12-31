@@ -362,6 +362,7 @@ impl Render for SettingsWindow {
             )
     }
 }
+#[cfg(debug_assertions)]
 pub(crate) fn check(step: u32, cx: &mut App) -> bool {
     let Some(h) = cx
         .windows()

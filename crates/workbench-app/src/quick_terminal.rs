@@ -68,7 +68,7 @@ pub(super) fn install(engine: Engine, directory: PathBuf, cx: &mut App) {
             // Native commands, reload and system quit wake immediately.
             // Appearance and update state still have a periodic fallback.
             let delay = if pending_reload { 60 } else { 300 };
-            wait_for_activity(
+            activity::wait_for_activity(
                 &rx,
                 cx.background_executor().timer(Duration::from_millis(delay)),
             )

@@ -1090,6 +1090,7 @@ impl Workbench {
 }
 
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(super) fn check_title_sheet(
         &mut self,
         n: u32,

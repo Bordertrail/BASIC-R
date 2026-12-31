@@ -723,6 +723,7 @@ impl Render for Panel {
     }
 }
 
+#[cfg(debug_assertions)]
 pub(super) fn check(step: u32, cx: &mut App) -> bool {
     #[cfg(debug_assertions)]
     {
@@ -805,6 +806,7 @@ fn check_panel(step: u32, cx: &mut App) -> bool {
         }
     }).unwrap_or(false)
 }
+#[cfg(debug_assertions)]
 pub(super) fn finish_test(cx: &mut App) {
     cx.remove_global::<Shared>();
 }

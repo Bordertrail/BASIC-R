@@ -518,6 +518,7 @@ impl Workbench {
             });
         }
     }
+    #[cfg(debug_assertions)]
     pub(super) fn comparison_probe(&self, cx: &mut App) -> bool {
         self.editor.sheet.is_some_and(|h| {
             h.update(cx, |s, _, _| {
@@ -546,6 +547,7 @@ impl Workbench {
             .update(cx, |_, w, cx| crate::fixture::control(id, w, cx))
             .unwrap();
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn capture_review(&self, label: &std::ffi::CStr, cx: &mut App) {
         if let Some(h) = self.editor.sheet {
             let _ = h.update(cx, |_, w, cx| {
@@ -557,6 +559,7 @@ impl Workbench {
 }
 
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(super) fn stale_probe(&self, cx: &mut App) -> bool {
         self.editor.sheet.is_some_and(|h| {
             h.update(cx, |s, _, _| {

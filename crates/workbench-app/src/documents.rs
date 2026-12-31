@@ -291,6 +291,7 @@ impl Workbench {
         }
     }
 
+    #[cfg(debug_assertions)]
     pub(super) fn document_check(&self, step: u32, w: &mut Window, cx: &mut Context<Self>) {
         use std::{fs, os::unix::fs::PermissionsExt};
         let dir = self.session.root.join("脚本 01");

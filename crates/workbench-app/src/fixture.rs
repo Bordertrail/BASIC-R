@@ -1,6 +1,9 @@
 //! Pointer input for isolated tests on the workbench’s own GPUI windows.
 mod cli;
+mod driver;
+mod smoke;
 use super::*;
+pub(crate) use driver::Scenario;
 use std::cell::RefCell;
 
 // Export only to the harness's temporary directory, never to the project or the log.

@@ -131,6 +131,7 @@ impl Host {
                 .update(cx, |_, w, cx| crate::request_fixture_frame(w, cx));
         }
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn ready(&self, cx: &mut App) -> bool {
         self.current.as_ref().is_some_and(|p| {
             p.handle
@@ -200,6 +201,7 @@ impl Workbench {
                 .unwrap();
         });
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn capture_git_review(&self, label: &std::ffi::CStr, cx: &mut App) {
         if let Some(p) = &self.git.reviews.current {
             let _ = p.handle.update(cx, |_, w, cx| {

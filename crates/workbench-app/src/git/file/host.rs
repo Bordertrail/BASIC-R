@@ -77,6 +77,7 @@ impl FileTools {
             f.focus.focus(w, cx)
         }
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn ready(&self, cx: &mut App) -> bool {
         self.host.as_ref().is_some_and(|f| {
             f.handle
@@ -107,6 +108,7 @@ impl FileTools {
                 .unwrap_or(false)
         })
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn probe_split(&self, step: u32, parent: &Window, cx: &mut App) -> bool {
         cfg!(debug_assertions)
             && self.host.as_ref().is_some_and(|f| {
@@ -119,6 +121,7 @@ impl FileTools {
                     .unwrap_or(false)
             })
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn probe_key(&self, key: &'static str, repeats: usize, cx: &mut App) -> bool {
         cfg!(debug_assertions)
             && self.host.as_ref().is_some_and(|f| {
@@ -139,6 +142,7 @@ impl FileTools {
                     .unwrap_or(false)
             })
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn probe_query(&self, query: &str) {
         if cfg!(debug_assertions)
             && let Some(f) = &self.host
@@ -146,12 +150,14 @@ impl FileTools {
             f.input.set_query(tr("搜索文件历史"), Some(query));
         }
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn probe_text(&self) -> Option<String> {
         self.host.as_ref()?.view.text()
     }
 }
 
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(crate) fn capture_file_history(&self, label: &std::ffi::CStr, cx: &mut App) {
         if let Some(f) = &self.file_git.host {
             let _ = f.handle.update(cx, |_, w, cx| {

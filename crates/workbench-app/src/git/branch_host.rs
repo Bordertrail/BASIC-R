@@ -112,6 +112,7 @@ impl Workbench {
             });
         }
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn branch_ready(&self, cx: &mut App) -> bool {
         self.git.board.form.as_ref().is_some_and(|f| {
             f.handle
@@ -150,6 +151,7 @@ impl Workbench {
             })
             .unwrap();
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn capture_branch(&self, label: &std::ffi::CStr, cx: &mut App) {
         if let Some(f) = &self.git.board.form {
             let _ = f.handle.update(cx, |_, w, cx| {

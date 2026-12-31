@@ -105,6 +105,7 @@ impl Sync {
             Surface::Remotes(inputs) => Some(inputs),
         }
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn remote_ready(&self, cx: &mut App) -> bool {
         self.remote_fields().is_some() && self.ready(cx)
     }
@@ -227,11 +228,13 @@ impl Sync {
     }
 }
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(crate) fn capture_remotes(&self, label: &std::ffi::CStr, cx: &mut App) {
         if self.sync.remote_fields().is_some() {
             self.capture_sync(label, cx);
         }
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn capture_sync(&self, label: &std::ffi::CStr, cx: &mut App) {
         if let Some(f) = &self.sync.host {
             let _ = f.handle.update(cx, |_, w, cx| {

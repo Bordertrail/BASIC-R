@@ -346,11 +346,13 @@ impl Workbench {
 }
 
 impl Workbench {
+    #[cfg(debug_assertions)]
     pub(super) fn start_env_check(&mut self) -> bool {
         self.syntax.expanded = true;
         self.env_filter.set_query("按键名筛选", Some("hoSt"));
         self.syntax.report.duplicates.contains("HOST") && self.syntax.report.missing == ["PORT"]
     }
+    #[cfg(debug_assertions)]
     pub(super) fn finish_env_check(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.syntax.visible != [0, 1] {
             return false;

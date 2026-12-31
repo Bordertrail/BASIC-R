@@ -95,6 +95,7 @@ pub(super) struct Preferences {
     pub(super) role: usize,
     pub saving: bool,
     error: Option<String>,
+    #[cfg(debug_assertions)]
     pub metrics: [u32; 4],
 }
 impl Preferences {

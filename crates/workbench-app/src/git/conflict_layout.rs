@@ -91,6 +91,7 @@ impl Dividers {
         }
         ready
     }
+    #[cfg(debug_assertions)]
     pub fn probe(&self, step: u32, w: &Window, cx: &mut App) -> bool {
         if !cfg!(debug_assertions) {
             return false;

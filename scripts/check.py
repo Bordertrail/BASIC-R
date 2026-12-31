@@ -787,7 +787,7 @@ child.on('exit', (code) => process.exit(code ?? 1));
         elif diagnostics and env.get("WB_SCREENSHOTS"):
             expected={"theme-paper","theme-override","theme-night","theme-find","about","configuration-errors","update-permission","update-checking","update-offer","update-download","update-current","update-error"}
         elif mode == "--edit-check" and not key_badge and not term_find and not gitleave and not drop and not managed and not undo and not transfer and not automation and not dock and not inspector and not diagnostics and not services and not documents and env.get("WB_SCREENSHOTS"):
-            expected = set(re.findall(r'=>\s*Some\(c"([a-z-]+)"\)', Path("crates/workbench-app/src/editing.rs").read_text()+Path("crates/workbench-app/src/launcher.rs").read_text()+Path("crates/workbench-app/src/clipboard.rs").read_text()+Path("crates/workbench-app/src/clipboard/settings.rs").read_text()))
+            expected = set(re.findall(r'=>\s*Some\(c"([a-z-]+)"\)', Path("crates/workbench-app/src/editing/probe.rs").read_text()+Path("crates/workbench-app/src/launcher.rs").read_text()+Path("crates/workbench-app/src/clipboard.rs").read_text()+Path("crates/workbench-app/src/clipboard/settings.rs").read_text()))
             if gitlists:
                 expected={"review-endpoint-changed","remote-stale","amend-stale","round-start-error","round-detail-error","round-truncated","round-binary","round-replaced","round-empty","round-end"}
             if gitdraft:

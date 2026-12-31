@@ -499,6 +499,7 @@ impl Workbench {
             .unwrap_or(false)
         })
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn config_capture(&self, label: &std::ffi::CStr, cx: &mut App) {
         if let Some(h) = self.tools.config {
             let _ = h.update(cx, |v, child, cx| {
