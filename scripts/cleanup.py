@@ -21,6 +21,7 @@ from version import FIRST, NOTES, PREFIX
 ROOT = Path(__file__).resolve().parents[1]
 STAMP = ".basic-r-complete"
 PKG = "BASIC-R.pkg"
+SOURCE = "BASIC-R-source.tar.gz"
 
 
 def sha(path):
@@ -68,17 +69,24 @@ def completed(base, pattern):
     return sorted(records, reverse=True)
 
 
-def prune_apps(base, release, verify, apply, current=None):
+def prune_apps(base, release, verify, apply, current=None, retained=None):
     """Call under the publication lock. A changed record never displaces a good backup."""
-    kept = set()
+    kept = {} if retained is None else retained
+    if current:
+        kept.setdefault(current, None)
     pattern = r"release-[0-9]+" if release else r"build-[a-zA-Z0-9_-]+"
-    for _, folder, record in completed(base, pattern):
+    records = completed(base, pattern)
+    if release:
+        records.sort(key=lambda r: int(r[1].name[8:]), reverse=True)
+    for _, folder, record in records:
         app = folder / NAME
         files = [app, folder / STAMP]
         if release:
             files.append(folder / PKG)
-            if len(record.split()) == 3:
+            if len(record.split()) >= 3:
                 files.append(folder / NOTES)
+            if len(record.split()) == 4:
+                files.append(folder / SOURCE)
         if (app.is_symlink() or not app.is_dir()
                 or any(p.is_symlink() or not p.is_file() for p in files[1:])):
             continue
@@ -93,7 +101,7 @@ def prune_apps(base, release, verify, apply, current=None):
         if fields != [digest, *(sha(p) for p in files[2:])]:
             continue
         if digest != current and digest not in kept and len(kept) < 2:
-            kept.add(digest)
+            kept[digest] = app
             continue
         print("Expire", app, "+ package" if release else "(rollback)")
         if apply:
@@ -103,6 +111,14 @@ def prune_apps(base, release, verify, apply, current=None):
                 item.unlink()
             if not any(folder.iterdir()):
                 folder.rmdir()
+    return kept
+
+
+def retain_versions(dist, verify, apply, current=None, archive=None):
+    """One two-version budget across verified packages and displaced bundles."""
+    kept = prune_apps(dist, True, verify, apply)
+    return prune_apps(archive or dist / "rollback", False, verify, apply,
+                      current=current, retained=kept)
 
 
 def publish(stage, dist, verify):
@@ -120,14 +136,20 @@ def publish(stage, dist, verify):
         if notes.is_symlink() or not notes.is_file():
             raise ValueError("Missing release notes")
         notes_sha = sha(notes)
+        source = stage / SOURCE
+        if not source.is_file() or source.is_symlink():
+            raise ValueError("Missing verified source archive")
+        source_sha = sha(source)
         dest = dist / f"release-{number}"
         if dest.exists() or dest.is_symlink():
             records = {p: record for _, p, record in completed(dist, r"release-[0-9]+")}
             if (dest in records and not (dest / NAME).is_symlink() and (dest / NAME).is_dir()
-                    and all(not p.is_symlink() and p.is_file() for p in (dest / PKG, dest / NOTES))
-                    and records[dest] == f"{digest} {sha(dest / PKG)} {notes_sha}"
-                    and sha(dest / NOTES) == notes_sha and manifest(dest / NAME) == manifest(app)):
+                    and all(not p.is_symlink() and p.is_file() for p in (dest / PKG, dest / NOTES, dest / SOURCE))
+                    and records[dest] == f"{digest} {sha(dest / PKG)} {notes_sha} {source_sha}"
+                    and sha(dest / SOURCE) == source_sha and sha(dest / NOTES) == notes_sha
+                    and manifest(dest / NAME) == manifest(app)):
                 # The package timestamp can differ between identical builds.
+                retain_versions(dist, verify, True)
                 return dest
             raise FileExistsError(f"Refusing to replace {dest}. Check the release tag and bundle.")
         if any(int(p.name[8:]) > int(number) for _, p, _ in completed(dist, r"release-[0-9]+")):
@@ -136,17 +158,18 @@ def publish(stage, dist, verify):
         output = stage / "verified"
         output.mkdir()
         shutil.copyfile(notes, output / NOTES)
+        source.rename(output / SOURCE)
         app.rename(output / NAME)
         pkg.rename(output / PKG)
-        complete(output, f"{digest} {checksum} {notes_sha}")
+        complete(output, f"{digest} {checksum} {notes_sha} {source_sha}")
         output.rename(dest)
-        prune_apps(dist, True, verify, True)
+        retain_versions(dist, verify, True)
         return dest
 
 
-def prune_runs(target, apply):
+def prune_runs(target, apply, keep=0):
     runs = [p for _, p, tag in completed(target, r"checks-[a-zA-Z0-9_]+") if tag == "checks"]
-    for run in runs[5:]:
+    for run in runs[keep:]:
         print("Expire", run)
         if apply:
             shutil.rmtree(run)
@@ -183,10 +206,20 @@ def main():
         local(stage)
         if stage.parent != target or not re.fullmatch(r"installer\.[a-zA-Z0-9]{6}", stage.name):
             parser.error("Unexpected installer stage")
+        from archive_source import archive
+        import version
+        build = version.resolve(ROOT)
+        version.verify(stage / "root" / NAME, build)
+        archive(ROOT, stage / "archive").rename(stage / SOURCE)
+        if version.resolve(ROOT) != build:
+            raise ValueError("Revision changed during source packaging")
         dest = publish(stage, dist, verify)
         print(dest / NAME)
         print(dest / NOTES)
         print(sha(dest / PKG), dest / PKG)
+        print(sha(dest / SOURCE), dest / SOURCE)
+        with locked(target):
+            prune_runs(target, True)
         return
     if args.finish_run:
         run = args.finish_run.absolute()
@@ -195,13 +228,12 @@ def main():
             parser.error("Unexpected check directory")
         with locked(target):
             complete(run, "checks")
-            prune_runs(target, True)
+            prune_runs(target, True, keep=1)
         return
     if not args.apply:
         print("Preview only. Use --apply to expire managed outputs.")
     with locked(dist):
-        prune_apps(dist, True, verify, args.apply)
-        prune_apps(dist / "rollback", False, verify, args.apply)
+        retain_versions(dist, verify, args.apply)
     if (dist / "sources").exists():
         with locked(dist / "sources"):
             prune_sources(dist / "sources", args.apply)

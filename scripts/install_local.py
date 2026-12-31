@@ -1,7 +1,7 @@
 """Install a locally built BASIC-R release or rehearse an upgrade offline.
 
 The destination name is fixed. No installer scripts run, no configuration is
-migrated, and this tool never quits an app. Keep two verified prior builds.
+migrated, and this tool never quits an app. Count rollback and release copies together.
 """
 import argparse
 import ctypes
@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 
 from bundle import NAME, check_identity
-from cleanup import complete, locked, prune_apps
+from cleanup import complete, locked, retain_versions
 
 APPLICATIONS = Path("/Applications")
 ARCHIVE = Path(__file__).resolve().parents[1] / "dist" / "rollback"
@@ -126,14 +126,16 @@ def _install(source, applications, archive, expected):
                 and (not replace or (staged.exists() and identity(staged) == current))):
             move(target, staged, replace)
         raise
+    retained = None
     if not replace:
         transaction.rmdir()
     else:
         # Failed or interrupted transactions have no completion marker.
         # They never evict a known good rollback.
         complete(transaction, expected)
-        prune_apps(archive, False, verify, True, current=wanted)
-    return wanted, staged if replace else None
+        retained = retain_versions(archive.parent, verify, True, current=wanted,
+                                    archive=archive).get(expected)
+    return wanted, retained
 
 
 def rehearse(previous, candidate):

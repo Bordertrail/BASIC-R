@@ -16,6 +16,11 @@ app=$(python3 scripts/bundle.py stage "$destination")
 stage=${app%/BASIC-R.app}
 [[ "${stage##*/}" == .basic-r-build-?* ]]
 trap 'rm -rf -- "$stage"' EXIT
+# Standalone builds own all intermediates. A caller supplying a shared Cargo
+# directory retains control of it (e.g. verify.sh uses a single temporary one).
+if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+    export CARGO_TARGET_DIR="$stage/cargo"
+fi
 snapshot="$stage/version.json"
 python3 -B scripts/version.py freeze "$snapshot"
 scripts/engine.sh
@@ -103,5 +108,8 @@ python3 -B scripts/version.py verify "$app" "$snapshot"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 unlink "$snapshot"
+if [[ "$CARGO_TARGET_DIR" == "$stage/cargo" ]]; then
+    rm -rf -- "$stage/cargo"
+fi
 python3 scripts/bundle.py publish "$destination" "$app"
 trap - EXIT

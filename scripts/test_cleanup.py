@@ -42,6 +42,7 @@ class Retention(unittest.TestCase):
             (app / "Contents/Resources").mkdir()
             (app / "Contents/Resources" / cleanup.NOTES).write_text(version)
             (stage / cleanup.PKG).write_text(version)
+            (stage / cleanup.SOURCE).write_text("source-" + version)
             return cleanup.publish(stage, self.dist, digest)
 
     def test_number_is_from_bundle_and_collision_does_not_replace_anything(self):
@@ -74,9 +75,12 @@ class Retention(unittest.TestCase):
         third = self.publish("c")
         self.assertFalse((first / NAME).exists())
         self.assertFalse((first / cleanup.PKG).exists())
+        self.assertFalse((first / cleanup.NOTES).exists())
+        self.assertFalse((first / cleanup.SOURCE).exists())
         self.assertEqual(note.read_text(), "keep")
         for folder in (second, third):
             self.assertEqual(digest(folder / NAME), (folder / cleanup.PKG).read_text())
+            self.assertEqual((folder / cleanup.SOURCE).read_text(), "source-" + digest(folder / NAME))
 
     def test_unmanaged_changed_and_linked_copies_never_count(self):
         foreign = build(self.dist / "release-14", "user")
@@ -100,12 +104,33 @@ class Retention(unittest.TestCase):
             prev, backup = install_local.install(build(self.root / version, version),
                                                  self.apps, archive, prev)
         self.assertEqual(digest(backup), "c")
-        self.assertCountEqual([digest(p) for p in archive.glob("*/" + NAME)], ["b", "c"])
+        self.assertCountEqual([digest(p) for p in archive.glob("*/" + NAME)], ["c"])
         install_local.install(backup, self.apps, archive, "d")
         self.assertEqual(digest(self.apps / NAME), "c")
-        self.assertCountEqual([digest(p) for p in archive.glob("*/" + NAME)], ["b", "d"])
+        self.assertCountEqual([digest(p) for p in archive.glob("*/" + NAME)], ["d"])
 
-    def test_only_five_finished_runs_and_preview_does_not_delete(self):
+    @patch.object(install_local, "verify", side_effect=digest)
+    def test_releases_are_the_rollback_and_do_not_get_duplicated(self, verify):
+        archive = self.dist / "rollback"
+        first = self.publish("a") / NAME
+        second = self.publish("b") / NAME
+        install_local.install(first, self.apps, archive)
+        current, old = install_local.install(second, self.apps, archive, "a")
+        self.assertEqual(old, first)
+        self.assertFalse(list(archive.glob("*/" + NAME)))
+        self.assertEqual(install_local.install(old, self.apps, archive, current), ("a", second))
+        self.assertFalse(list(archive.glob("*/" + NAME)))
+        self.assertEqual(digest(self.apps / NAME), "a")
+
+    def test_prune_order_uses_release_number_not_timestamp(self):
+        first = self.publish("a")
+        second = self.publish("b")
+        (first / cleanup.STAMP).touch()
+        third = self.publish("c")
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists() and third.exists())
+
+    def test_finished_runs_expire_without_removing_active_tests(self):
         live = self.root / "checks-live"
         live.mkdir()
         for n in range(7):
@@ -114,9 +139,11 @@ class Retention(unittest.TestCase):
             cleanup.complete(run, "checks")
         cleanup.prune_runs(self.root, False)
         self.assertEqual(len(list(self.root.glob("checks-*"))), 8)
+        cleanup.prune_runs(self.root, True, keep=1)
+        self.assertEqual(len(list(self.root.glob("checks-*"))), 2)
         cleanup.prune_runs(self.root, True)
         self.assertTrue(live.is_dir())
-        self.assertEqual(len(list(self.root.glob("checks-*"))), 6)
+        self.assertEqual(len(list(self.root.glob("checks-*"))), 1)
 
     def test_source_build_failure_removes_extraction(self):
         with patch.object(archive_source, "archive", side_effect=ValueError("test")):

@@ -9,11 +9,14 @@ tool=zig-aarch64-macos-0.17.1
 kit=.cache/ghostty/macos/GhosttyKit.xcframework/macos-arm64
 [[ "$(uname -sm)" == "Darwin arm64" ]] || { echo "Requires macOS arm64" >&2; exit 1; }
 mkdir -p .cache/tools
+scratch=$(mktemp -d "$PWD/.cache/engine.XXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
 if [[ ! -d .cache/ghostty ]]; then
-    if [[ ! -d .cache/upstream.git ]]; then git init --bare .cache/upstream.git; fi
-    git -C .cache/upstream.git fetch --depth=1 https://github.com/ghostty-org/ghostty.git "$sha"
-    src=$(mktemp -d .cache/ghostty.XXXXXX)
-    git -C .cache/upstream.git archive "$sha" | tar -x -C "$src"
+    git init --bare "$scratch/upstream.git"
+    git -C "$scratch/upstream.git" fetch --depth=1 https://github.com/ghostty-org/ghostty.git "$sha"
+    src="$scratch/ghostty"
+    mkdir "$src"
+    git -C "$scratch/upstream.git" archive "$sha" | tar -x -C "$src"
     echo "$sha" >"$src/.pinned-revision"
     mv "$src" .cache/ghostty
 fi
@@ -73,13 +76,14 @@ if [[ "$(cat .cache/ghostty/.workbench-built 2>/dev/null || true)" == "$stamp" &
     exit 0
 fi
 if [[ ! -x ".cache/tools/$tool/zig" ]]; then
-    curl -fL --retry 3 "https://ziglang.org/download/0.17.1/$tool.tar.xz" -o ".cache/$tool.tar.xz"
-    echo "$zig_sha  .cache/$tool.tar.xz" | shasum -a 256 -c -
-    tar -xJf ".cache/$tool.tar.xz" -C .cache/tools
+    curl -fL --retry 3 "https://ziglang.org/download/0.17.1/$tool.tar.xz" -o "$scratch/$tool.tar.xz"
+    echo "$zig_sha  $scratch/$tool.tar.xz" | shasum -a 256 -c -
+    tar -xJf "$scratch/$tool.tar.xz" -C "$scratch"
+    mv "$scratch/$tool" .cache/tools/
 fi
 zig="$PWD/.cache/tools/$tool/zig"
 [[ "$("$zig" version)" == 0.17.1 ]]
 cd .cache/ghostty
-"$zig" build -Demit-macos-app=false -Demit-xcframework=true -Dxcframework-target=native -Doptimize=ReleaseFast
+"$zig" build --cache-dir "$scratch/zig-cache" -Demit-macos-app=false -Demit-xcframework=true -Dxcframework-target=native -Doptimize=ReleaseFast
 cmp include/ghostty.h macos/GhosttyKit.xcframework/macos-arm64/Headers/ghostty.h
 echo "$stamp" >.workbench-built

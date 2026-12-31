@@ -6,6 +6,8 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-16.4.app ]]; then
 fi
 mkdir -p target
 run=$(mktemp -d "$PWD/target/checks-XXXXXX")
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$run/helpers/cargo}"
+export WB_BUNDLE="${WB_BUNDLE:-$run/helpers/BASIC-R.app}"
 finish_checks() {
     rm -rf -- "$run/helpers"
     python3 -B scripts/cleanup.py --finish-run "$run"
@@ -16,7 +18,6 @@ if [[ "${1:-}" == --screens ]]; then
     WB_SCREENSHOTS="$run/screenshots"
     mkdir "$WB_SCREENSHOTS"
     export WB_SCREENSHOTS
-    export WB_BUNDLE="$PWD/target/screens/BASIC-R.app"
     printf 'Window snapshots %s\n' "$WB_SCREENSHOTS"
     shift
     if [[ $# == 0 ]]; then set -- --editing; fi
@@ -28,12 +29,12 @@ python3 -B scripts/test_intents.py "${WB_BUNDLE:-dist/BASIC-R.app}"
 WB_BUNDLE="${WB_BUNDLE:-dist/BASIC-R.app}" python3 -B scripts/test_updates.py
 bash scripts/test_pasteboard.sh
 ruler_dir="$run/helpers"
-mkdir "$ruler_dir"
+mkdir -p "$ruler_dir"
 xcrun clang -fobjc-arc -Wall -Werror -framework AppKit scripts/test_ruler.m -o "$ruler_dir/check"
 "$ruler_dir/check"
 xcrun clang -fobjc-arc -Wall -Werror -framework AppKit -framework IOSurface -framework QuartzCore scripts/test_overview_thumbnail.m -o "$ruler_dir/overview-thumbnail"
 "$ruler_dir/overview-thumbnail"
-xcrun swiftc -module-cache-path "$PWD/target/intent-modules" native/NotificationDuration.swift scripts/test_notification_duration.swift -o "$ruler_dir/notification-duration"
+xcrun swiftc -module-cache-path "$ruler_dir/intent-modules" native/NotificationDuration.swift scripts/test_notification_duration.swift -o "$ruler_dir/notification-duration"
 for lang in zh-Hans en; do
     "$ruler_dir/notification-duration" -AppleLanguages "($lang)" -AppleLocale "$lang"
 done

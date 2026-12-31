@@ -48,7 +48,7 @@ triple = "arm64-apple-macosx13.0"
 module = "WorkbenchIntents"
 values = out/"Intents.swiftconstvalues"
 flags = ["-D","WB_FIXTURES","-Xcc","-DWB_FIXTURES"] if len(sys.argv)>2 and sys.argv[2]=="debug" else []
-subprocess.run([compiler,*flags,"-module-cache-path",root/"target/intent-modules","-target",triple,
+subprocess.run([compiler,*flags,"-module-cache-path",out/"swift-modules","-target",triple,
     "-module-name",module,"-sdk",sdk,"-parse-as-library","-whole-module-optimization","-O",
     "-emit-object","-o",out/"Intents.o","-emit-const-values-path",values,
     "-Xfrontend","-const-gather-protocols-file","-Xfrontend",out/"protocols.json",
