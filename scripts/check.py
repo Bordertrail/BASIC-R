@@ -762,6 +762,9 @@ child.on('exit', (code) => process.exit(code ?? 1));
         elif foreground and env.get("WB_SCREENSHOTS"):
             expected={"git-before-background","git-after-activation"}
         elif history and env.get("WB_SCREENSHOTS"):
+            for name in ("remotes-end", "remotes-multiple"):
+                if f"Remote pixels {name} valid=1 " not in output:
+                    raise WindowFailure(f"Remote list and name field not presented together in {name}")
             expected={"worktrees-current","worktrees-locked","worktrees-detached","worktrees-open-failed","worktrees-prunable","worktrees-unavailable","remotes-multiple","remotes-end","commits-empty","commits-create-tag","switch-list-start","switch-list-end","commits-failure","commits-graph","commits-filter","commits-missing","commits-retained","commits-more","commits-restored","stashes-empty","board-upstream","board-fetched","switch-unrepresentable"}
         elif syntax and env.get("WB_SCREENSHOTS"):
             expected={"syntax-sql","syntax-vue","syntax-java","syntax-js","syntax-ts",
@@ -794,7 +797,7 @@ child.on('exit', (code) => process.exit(code ?? 1));
             if gitdraft:
                 expected={"merge-diff-three","merge-incoming","merge-base","merge-edited","merge-discard","merge-stale","merge-binary","merge-removed","merge-delete-menu","restore-large","restore-binary","gitlink-versions","gitlink-preview","gitlink-conflict","gitlink-confirm","gitlink-stale","gitlink-resolved"}
             elif pickers:
-                expected={"refs-unborn","returning-multiple","returning-truncated","history-diff-files","history-one-file","branch-one-file","tag-inspector","tag-review","tag-error","tag-existing","tag-conflict","tag-partial","tag-disagreement","board-linked","board-create","board-merge","board-confirm","board-switch","refs-new","refs-tag","refs-rename","refs-stash"}
+                expected={"refs-unborn","returning-multiple","returning-truncated","history-diff-files","history-one-file","history-all-files","branch-one-file","tag-inspector","tag-review","tag-error","tag-existing","tag-conflict","tag-partial","tag-disagreement","board-linked","board-create","board-merge","board-confirm","board-switch","refs-new","refs-tag","refs-rename","refs-stash"}
             if reviewshots:
                 expected={"copy-occupied","copy-saved","external-missing","external","review","save-review","review-stale","review-empty","review-large"}
             if args.launcher:
@@ -1012,6 +1015,7 @@ if args.kitty or args.all:
 if args.pickers or args.all:
     check("--edit-check",2,["Pointer control=review-tag ", "Pointer control=tag-recheck ", "Pointer control=ref-confirm ",
         "Git overview focused=true project_and_close=true",
+        "History picker all_paths=9 both_files=true displayed=true",
         "Pointer control=new-ref ", "Pointer control=git-form-option ", "Pointer control=stash-create ",
         "Pointer control=revision-pick ", "Pointer control=revision-revert ",
         "Tag partial rejected=true copied=true retained=true reloaded=true blocked=true",

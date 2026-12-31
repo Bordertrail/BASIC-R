@@ -119,6 +119,13 @@ impl OptionList {
                             .unwrap_or(false)
                     });
                     s.dismiss_git_options(w, cx);
+                    #[cfg(debug_assertions)]
+                    if data.kind == Pick::Diff && std::env::var_os("WB_PICKERS_TEST").is_some() {
+                        eprintln!(
+                            "Diff picker finish page={:?} old={} new={index:?} attached={attached} current={}",
+                            data.page, data.selected, data.current(s)
+                        );
+                    }
                     if attached
                         && data.current(s)
                         && let Some(i) = index
@@ -499,12 +506,16 @@ impl Workbench {
                     .unwrap_or(false)
             };
             if ready {
+                let diff = p.data.kind == Pick::Diff;
                 self.git.picker.as_mut().unwrap().pending_key = None;
                 let _ = handle.update(cx, |_, child, cx| {
                     child.defer(cx, move |w, cx| {
                         w.refresh();
                         w.draw(cx).clear(cx);
-                        w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                        let handled = w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+                        if diff {
+                            eprintln!("Diff picker key={key} handled={handled}");
+                        }
                     });
                 });
             }
@@ -679,6 +690,12 @@ impl Workbench {
         // Timeline rows load asynchronously. The read-only views exist only
         // after a GPUI frame has mounted the corresponding revision.
         if std::env::var_os("WB_PICKERS_TEST").is_some() {
+            // Enter is dispatched at the end of an effect cycle. The popup
+            // closes in a second, deferred owner update which starts the read.
+            // Don't sample the old diff between dispatch and that update.
+            if matches!(next.saturating_sub(4), 119 | 126 | 133) && self.git.picker.is_some() {
+                return true;
+            }
             if next == 4 + 4 && !self.git.refs.labels.iter().all(|label| label.visible()) {
                 return true;
             }
@@ -1244,11 +1261,29 @@ impl Workbench {
                 assert_eq!(self.git.picker.as_ref().unwrap().data.highlighted.get(), 0);
                 self.queue_option_key("enter");
             }
-            127 => {
+            126 => {
+                let t = &self.git.timeline;
+                let displayed = self.git.view.text().unwrap();
                 assert!(
-                    self.git.timeline.file.is_none()
-                        && self.git.timeline.diff.contains("另一个文件")
+                    self.git.picker.is_none()
+                        && t.file.is_none()
+                        && t.paths.len() == 9
+                        && [&t.diff, &displayed].iter().all(|text| {
+                            text.contains("只包含这个文件") && text.contains("另一个文件")
+                        }),
+                    "History reset picker={} file={:?} paths={} bytes={} displayed={}",
+                    self.git.picker.is_some(),
+                    t.file,
+                    t.paths.len(),
+                    t.diff.len(),
+                    displayed.len()
                 );
+                eprintln!("History picker all_paths=9 both_files=true displayed=true");
+                crate::prepare_snapshot(w, cx);
+                self.engine
+                    .fixture_screenshot(&self.shells[0], c"history-all-files");
+            }
+            127 => {
                 self.switch_page(Page::Refs, w, cx);
             }
             129 => {

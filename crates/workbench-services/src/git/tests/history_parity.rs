@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn history_returns_to_all_files_after_literal_selection() -> Result<()> {
+    let tmp = project();
+    let dir = tmp.path();
+    for i in 0..7 {
+        fs::write(
+            dir.join(format!("context-{i}.md")),
+            format!("section {i}\n"),
+        )?;
+    }
+    let literal = "中文 文件[0].txt";
+    fs::write(dir.join(literal), "只包含这个文件\n")?;
+    fs::write(dir.join("中文 文件0.txt"), "另一个文件\n")?;
+    git(dir, &["add", "-A"])?;
+    git(dir, &["commit", "-qm", "逐文件查看 9 个文件"])?;
+    let repo = open(dir);
+    let revision = &repo.history("", 100)?.entries[0];
+    let first = file::ReadToken::default();
+    let paths = repo.revision_paths_with(revision, Some(&first))?;
+    assert_eq!(paths.len(), 9);
+    assert_eq!(paths.last().map(String::as_str), Some(literal));
+    let single = repo.revision_preview_with(revision, Some(literal), Some(&first))?;
+    assert!(!single.truncated && single.text.contains("+只包含这个文件"));
+    assert!(!single.text.contains("+另一个文件"));
+
+    first.cancel();
+    let next = file::ReadToken::default();
+    assert_eq!(repo.revision_paths_with(revision, Some(&next))?, paths);
+    let all = repo.revision_preview_with(revision, None, Some(&next))?;
+    assert!(!all.truncated);
+    assert_eq!(all.text.matches("diff --git ").count(), 9);
+    assert!(all.text.contains("+只包含这个文件") && all.text.contains("+另一个文件"));
+    Ok(())
+}
+
+#[test]
 fn marks_staged_and_unstaged_paths() -> Result<()> {
     let tmp = project();
     let dir = tmp.path();

@@ -118,6 +118,29 @@ static NSInteger wbSearchInk(NSBitmapImageRep *bitmap,CGFloat scale,NSRect rect,
     }
     return count;
 }
+// Both remote selections are scrolled to the bottom of the visible list.
+// The native name field can show the new value one frame before the Metal
+// list. Check the highlight and distinguish "zulu" from the long mirror name
+// on both sides, in addition to the probe's exact model and field checks.
+static bool wbCheckRemoteBitmap(NSBitmapImageRep *bitmap,CGFloat scale,NSString *label) {
+    BOOL mirror=[label isEqual:@"remotes-multiple"];
+    if(!mirror && ![label isEqual:@"remotes-end"])return true;
+    CGFloat h=bitmap.pixelsHigh/scale;
+    if(h<230 || bitmap.pixelsWide/scale<330)return false;
+    NSColor *(^color)(CGFloat)=^NSColor *(CGFloat y){
+        return [[bitmap colorAtX:floor(6*scale) y:floor(y*scale)] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    };
+    NSColor *selected=color(h-17),*above=color(h-51);
+    NSInteger row=wbSearchInk(bitmap,scale,NSMakeRect(10,h-28,31,23),NO);
+    NSInteger suffix=wbSearchInk(bitmap,scale,NSMakeRect(53,h-28,74,23),NO);
+    NSInteger name=wbSearchInk(bitmap,scale,NSMakeRect(172,81,31,23),NO);
+    NSInteger detail=wbSearchInk(bitmap,scale,NSMakeRect(224,81,84,23),NO);
+    BOOL valid=selected && above && selected.greenComponent>above.greenComponent+.045
+        && row>12 && name>12 && (mirror ? suffix>25 && detail>25 : suffix==0 && detail==0);
+    fprintf(stderr,"Remote pixels %s valid=%d row=%ld suffix=%ld name=%ld detail=%ld\n",
+        label.UTF8String,valid,(long)row,(long)suffix,(long)name,(long)detail);
+    return valid;
+}
 // Use the bottom-right native terminal's frame as the reference. An old
 // GPUI layer with current native terminal text can otherwise look complete.
 static bool wbCheckSplitBitmap(NSBitmapImageRep *bitmap,CGFloat scale,NSString *label,NSRect active) {
@@ -474,7 +497,17 @@ static void wbCaptureOwnWindow(NSWindow *target,NSInteger number,NSString *file,
                     // An occluded window can return its last composited surface
                     // on the first request. Keep the action paused, record the
                     // stale frame, and require the same check on the next one.
-                    if((!wbCheckPaneBitmap(bitmap,scale,label,pane,display) || !wbCheckSplitBitmap(bitmap,scale,label,active) || !wbCheckPushBitmap(bitmap,scale,label) || !wbCheckWorkspaceBitmap(bitmap,scale,label) || !wbCheckAppearanceBitmap(bitmap,scale,label) || !wbCheckSearchBitmap(bitmap,scale,label) || !wbCheckTaskBitmap(bitmap,scale,label,taskBody) || !wbCheckRestoreBitmap(bitmap,scale,label) || !wbCheckRoundBitmap(bitmap,scale,label)) && occluded && retry<2){
+                    BOOL stale=!wbCheckPaneBitmap(bitmap,scale,label,pane,display)
+                        || !wbCheckSplitBitmap(bitmap,scale,label,active)
+                        || !wbCheckPushBitmap(bitmap,scale,label)
+                        || !wbCheckWorkspaceBitmap(bitmap,scale,label)
+                        || !wbCheckAppearanceBitmap(bitmap,scale,label)
+                        || !wbCheckSearchBitmap(bitmap,scale,label)
+                        || !wbCheckTaskBitmap(bitmap,scale,label,taskBody)
+                        || !wbCheckRestoreBitmap(bitmap,scale,label)
+                        || !wbCheckRoundBitmap(bitmap,scale,label)
+                        || !wbCheckRemoteBitmap(bitmap,scale,label);
+                    if(stale && occluded && retry<2){
                         fprintf(stderr,"Snapshot stale occluded %s retry=%u\n",label.UTF8String,retry+1);
                         dispatch_async(dispatch_get_main_queue(),^{
                             wbCaptureOwnWindow(target,number,file,label,retry+1,active);
