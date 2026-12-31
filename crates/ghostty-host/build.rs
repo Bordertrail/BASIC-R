@@ -6,13 +6,16 @@ fn main() {
         "aarch64-apple-darwin",
         "BASIC-R requires Apple Silicon"
     );
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    // Cargo can reuse this build-script executable after the source tree
+    // moves. Resolve the invoking manifest, not the path baked into the tool.
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("crate directory"))
         .join("../..")
         .canonicalize()
         .expect("workspace path");
     // Only debug probes can link the disposable instrumented Zig build.
     println!("cargo:rerun-if-env-changed=WB_ENGINE_PROBE");
     println!("cargo:rerun-if-env-changed=BASIC_R_BUILD_ROOT");
+    println!("cargo:rerun-if-env-changed=PWD");
     let kit = if let Ok(name) = env::var("WB_ENGINE_PROBE") {
         assert_eq!(env::var("PROFILE").as_deref(), Ok("debug"));
         assert!(
@@ -32,15 +35,11 @@ fn main() {
         inputs.join(".cache/ghostty/macos/GhosttyKit.xcframework/macos-arm64")
     };
     let bridge = root.join("native/bridge.m");
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("vendor/sparkle/include").display()
-    );
+    println!("cargo:rerun-if-changed=../../vendor/sparkle/include");
     // bridge.m includes implementation fragments. Track the directory so a
     // new direct or nested include cannot silently escape incremental builds.
-    println!("cargo:rerun-if-changed={}", root.join("native").display());
+    println!("cargo:rerun-if-changed=../../native");
     for file in [
-        &bridge,
         &kit.join("Headers/ghostty.h"),
         &kit.join("libghostty-internal.a"),
     ] {

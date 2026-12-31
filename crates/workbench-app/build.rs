@@ -10,10 +10,14 @@ fn tool(name: &str) -> Command {
 }
 
 fn main() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    // A shared target may still contain a build script from another checkout.
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("crate directory"))
         .join("../..")
         .canonicalize()
         .unwrap();
+    // Resolve watched files against the current package, even when both
+    // checkouts still exist and the copied Rust sources kept their mtimes.
+    println!("cargo:rerun-if-env-changed=PWD");
     for file in [
         "native/Shortcuts.h",
         "native/IntentEnums.json",
@@ -23,7 +27,7 @@ fn main() {
         "scripts/intent_metadata.py",
         "crates/ghostty-host/src/script_keys.rs",
     ] {
-        println!("cargo:rerun-if-changed={}", root.join(file).display());
+        println!("cargo:rerun-if-changed=../../{file}");
     }
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
