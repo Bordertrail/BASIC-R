@@ -1,6 +1,7 @@
 """Publish a verified macOS build without merging it with old resources."""
 import base64
 import ctypes
+import json
 import urllib.parse
 import os
 from pathlib import Path
@@ -16,6 +17,22 @@ else:
 
 NAME = "BASIC-R.app"
 IDENTIFIER = "dev.rustworkbench.app"
+
+
+def release_cargo(home, env):
+    """Keep the builder's home out of file!() and panic paths in dependencies."""
+    flag = f"--remap-path-prefix={home}=~"
+    # Cargo ignores build.rustflags if either environment override is set.
+    # Use its encoded form to keep a home containing spaces a single argument.
+    if "CARGO_ENCODED_RUSTFLAGS" in env or "RUSTFLAGS" in env:
+        if "CARGO_ENCODED_RUSTFLAGS" in env:
+            flags = env["CARGO_ENCODED_RUSTFLAGS"]
+        else:
+            flags = "\x1f".join(filter(None, env["RUSTFLAGS"].split(" ")))
+        env["CARGO_ENCODED_RUSTFLAGS"] = (flags + "\x1f" if flags else "") + flag
+        return ["cargo", "build"]
+    # Let Cargo merge with existing configuration when there are no overrides.
+    return ["cargo", "build", "--config", "build.rustflags=" + json.dumps([flag], ensure_ascii=False)]
 
 
 def update_settings(env):
@@ -108,10 +125,12 @@ def publish(raw, built, before_swap=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "stage":
+    if sys.argv[1:2] == ["release-build"]:
+        os.execvp("cargo", release_cargo(Path.home(), os.environ) + sys.argv[2:])
+    elif len(sys.argv) == 3 and sys.argv[1] == "stage":
         print(stage(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "publish":
         from cleanup import ROOT, publish_bundle
         print(publish_bundle(ROOT, sys.argv[2], Path(sys.argv[3])))
     else:
-        raise SystemExit("Expected stage DESTINATION or publish DESTINATION STAGED")
+        raise SystemExit("Expected release-build ARGS, stage DESTINATION or publish DESTINATION STAGED")

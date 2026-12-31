@@ -6,9 +6,10 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-16.4.app ]]; then
     export DEVELOPER_DIR=/Applications/Xcode-16.4.app/Contents/Developer
 fi
 features=()
+cargo_build=(cargo build)
 case "${1:-}" in
     "") build=dev; output=dist ;;
-    --release) build=release; output=dist/release ;;
+    --release) build=release; output=dist/release; cargo_build=(python3 -B scripts/bundle.py release-build) ;;
     --metrics) build=release; output=target/metrics; features=(--features startup-metrics) ;;
     *) echo "Usage: $0 [--release|--metrics]" >&2; exit 2 ;;
 esac
@@ -36,7 +37,7 @@ python3 -B scripts/version.py freeze "$snapshot"
 scripts/engine.sh
 # Stage the executable and metadata from the same Cargo invocation, including
 # when a release or a measurement build uses its own CARGO_TARGET_DIR.
-artifacts=$(cargo build --locked -p workbench-app --bin workbench-app --profile "$build" ${features[@]+"${features[@]}"} --message-format=json-render-diagnostics |
+artifacts=$("${cargo_build[@]}" --locked -p workbench-app --bin workbench-app --profile "$build" ${features[@]+"${features[@]}"} --message-format=json-render-diagnostics |
     python3 -c 'import sys,json
 items=[item for item in map(json.loads,sys.stdin) if "/crates/workbench-app#" in item.get("package_id", "")]
 paths=[item["out_dir"] for item in items if item["reason"]=="build-script-executed"]
@@ -109,6 +110,8 @@ for marker in (b"WBStartup ", b"WBEcho event=", b"WBSearch result="):
         raise SystemExit("Wrong startup instrumentation in the staged binary")
 if (b"M0 created=" in data) != (sys.argv[2] != "--release"):
     raise SystemExit("Unexpected build profile in the staged binary")
+if sys.argv[2] == "--release" and bytes(pathlib.Path.home()) + b"/" in data:
+    raise SystemExit("Local home directory embedded in release binary. Check target-specific Rust flags.")
 PYTHON
 plutil -lint "$app/Contents/Info.plist"
 for key in CFBundleName CFBundleDisplayName CFBundleExecutable; do

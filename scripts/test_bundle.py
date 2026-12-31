@@ -13,6 +13,20 @@ from unittest.mock import patch
 
 
 class PublishTest(unittest.TestCase):
+    def test_release_preserves_rust_flags_and_remaps_paths_with_spaces(self):
+        home = Path("/Users/构建 用户")
+        flag = "--remap-path-prefix=/Users/构建 用户=~"
+        self.assertEqual(bundle.release_cargo(home, {}), [
+            "cargo", "build", "--config", f'build.rustflags=["{flag}"]'])
+        for env, expected in [
+            ({"RUSTFLAGS": " -C  opt-level=2 "}, "-C\x1fopt-level=2\x1f"),
+            ({"CARGO_ENCODED_RUSTFLAGS": "-L\x1fa b", "RUSTFLAGS": "-Dwarnings"}, "-L\x1fa b\x1f"),
+            ({"CARGO_ENCODED_RUSTFLAGS": ""}, ""),
+        ]:
+            with self.subTest(env=env):
+                self.assertEqual(bundle.release_cargo(home, env), ["cargo", "build"])
+                self.assertEqual(env["CARGO_ENCODED_RUSTFLAGS"], expected + flag)
+
     def test_sparkle_packaging_import_from_project_root(self):
         subprocess.run([sys.executable, "-B", "-c",
                         "from scripts.bundle import update_settings; update_settings({})"],
