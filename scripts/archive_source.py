@@ -11,6 +11,7 @@ import tarfile
 import tempfile
 
 from cleanup import locked, prune_sources
+import scratch
 import version
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,7 +88,8 @@ def verify_build(root):
     # compiles from the extracted source in a completely separate target.
     target = root / "target"
     target.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="from-archive-", dir=target) as tmp:
+    with tempfile.TemporaryDirectory(prefix="from-archive-", dir=target) as tmp, \
+            scratch.active(root, Path(tmp)) as lease:
         tmp = Path(tmp)
         source = archive(root, tmp)
         with tarfile.open(source) as data:
@@ -106,7 +108,7 @@ def verify_build(root):
         env = dict(os.environ, CARGO_TARGET_DIR=str(project / "target"))
         for key in ("CARGO_BUILD_BUILD_DIR", "BASIC_R_BUILD_ROOT", "WB_BUNDLE", "WB_ENGINE_PROBE"):
             env.pop(key, None)
-        subprocess.run(["scripts/installer.sh"], cwd=project, env=env, check=True)
+        subprocess.run(["scripts/installer.sh"], cwd=project, env=env, check=True, pass_fds=(lease,))
         version.verify(project / "dist" / f"release-{build.number}" / "BASIC-R.app", build)
         print("Source archive build verified")
 

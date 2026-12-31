@@ -20,6 +20,8 @@ kit=.cache/ghostty/macos/GhosttyKit.xcframework/macos-arm64
 mkdir -p .cache/tools
 scratch=$(mktemp -d "$PWD/.cache/engine.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
+exec 6>"$scratch/.basic-r-work"
+python3 -B "$project/scripts/scratch.py" "$scratch" 6
 if [[ ! -d .cache/ghostty ]]; then
     src="$scratch/ghostty"
     mkdir "$src"

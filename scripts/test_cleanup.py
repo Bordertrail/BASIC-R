@@ -1,6 +1,9 @@
 """Retention tests only touch disposable data."""
 from pathlib import Path
+import os
 import plistlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,6 +12,7 @@ import archive_source
 import bundle
 import cleanup
 import install_local
+import scratch
 from bundle import NAME
 
 
@@ -150,6 +154,78 @@ class Retention(unittest.TestCase):
             with self.assertRaises(ValueError):
                 archive_source.verify_build(self.root)
         self.assertFalse(list((self.root / "target").iterdir()))
+
+    def test_abandoned_stages_only_after_last_holder_exits(self):
+        for path in ("target/installer.ABc678", "target/checks-ABC123", "target/from-archive-xy1234_a",
+                     "target/engine-qa-11223344", ".cache/engine.A1B2C3", "dist/.basic-r-build-abc123_x",
+                     "dist/release/.basic-r-build-abcdef12", "target/metrics/.basic-r-build-abcdef12",
+                     "target/engineQA/.basic-r-build-abcdef12"):
+            with self.subTest(path=path):
+                folder = self.root / path
+                folder.mkdir(parents=True, mode=0o700)
+                with scratch.active(self.root, folder) as lease:
+                    (folder / "intermediate").write_bytes(b"never a published release")
+                    scratch.prune(self.root, True)
+                    self.assertTrue(folder.is_dir())
+                    worker = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                              pass_fds=(lease,), stdin=subprocess.PIPE)
+                with worker:
+                    try:
+                        scratch.prune(self.root, True)
+                        self.assertTrue(folder.is_dir())
+                    finally:
+                        worker.stdin.close()
+                scratch.prune(self.root, False)
+                self.assertTrue(folder.is_dir())
+                scratch.prune(self.root, True)
+                self.assertFalse(folder.exists())
+
+    def test_interrupted_bash_stage_and_ignored_neighbours(self):
+        parent = self.root / "target"
+        parent.mkdir()
+        victim = parent / "installer.aBc123"
+        victim.mkdir(mode=0o700)
+        # Use the same descriptor handoff as installer.sh. Interrupt only
+        # this disposable child shell while its built-in read is blocked.
+        shell = 'exec 8>"$1/.basic-r-work"; "$2" -B -c "$3" "$1"; echo ready; read -r reply'
+        register = ('import sys; from pathlib import Path; sys.path.insert(0, '
+                    + repr(str(Path(__file__).resolve().parent))
+                    + '); import scratch; scratch.register(Path(sys.argv[1]), 8)')
+        with subprocess.Popen(["/bin/bash", "-ec", shell, "fixture", victim, sys.executable, register],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                self.assertEqual(child.stdout.readline(), b"ready\n")
+                scratch.prune(self.root, True)
+                self.assertTrue(victim.exists())
+            finally:
+                child.kill()
+        copied = (victim / scratch.MARK).read_bytes()
+        other = parent / "installer.xYz789"
+        other.mkdir(mode=0o700)
+        (other / scratch.MARK).write_bytes(copied)
+        linked = parent / "checks-aaaaaa"
+        linked.symlink_to(other, target_is_directory=True)
+        foreign = parent / "checks-bbbbbb"
+        foreign.mkdir(mode=0o700)
+        (foreign / scratch.MARK).symlink_to(other / scratch.MARK)
+        scratch.prune(self.root, True)
+        self.assertFalse(victim.exists())
+        self.assertTrue(linked.is_symlink() and (foreign / scratch.MARK).is_symlink())
+        self.assertEqual((other / scratch.MARK).read_bytes(), copied)
+
+    def test_never_reap_custom_completed_moved_or_public_stage(self):
+        paths = [self.root / name for name in (
+            "outside/installer.abcdef", "target/checks-123456", "target/installer.123456",
+            "dist/.basic-r-build-a1b2c3d4", "dist/release-112")]
+        for folder in paths:
+            folder.mkdir(parents=True, mode=0o700)
+            with (folder / scratch.MARK).open("xb") as marker:
+                scratch.register(folder, marker.fileno())
+        cleanup.complete(paths[1], "checks")
+        paths[2] = paths[2].rename(paths[2].with_name("installer.654321"))
+        os.chmod(paths[3], 0o755)
+        scratch.prune(self.root, True)
+        self.assertTrue(all(p.is_dir() for p in paths))
 
     def test_aborted_copy_does_not_leave_a_backup(self):
         archive = self.dist / "rollback"

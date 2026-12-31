@@ -17,10 +17,13 @@ app=$(python3 scripts/bundle.py stage "$destination")
 stage=${app%/BASIC-R.app}
 [[ "${stage##*/}" == .basic-r-build-?* ]]
 trap 'rm -rf -- "$stage"' EXIT
+exec 7>"$stage/.basic-r-work"
+python3 -B scripts/scratch.py "$stage" 7
 # Standalone builds own all intermediates. A caller supplying a shared Cargo
 # directory retains control of it (e.g. verify.sh uses a single temporary one).
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
     export CARGO_TARGET_DIR="$stage/cargo"
+    export CARGO_INCREMENTAL=0
 fi
 # An explicit engine.sh build is a reusable development dependency. Otherwise
 # keep the compiler, Zig sources, native kit and Sparkle inside this stage.
@@ -122,5 +125,6 @@ fi
 if [[ "${BASIC_R_BUILD_ROOT:-}" == "$stage/inputs" ]]; then
     rm -rf -- "$stage/inputs"
 fi
+unlink "$stage/.basic-r-work"
 python3 scripts/bundle.py publish "$destination" "$app"
 trap - EXIT

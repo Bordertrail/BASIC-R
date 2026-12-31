@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 mkdir -p target
 stage=$(mktemp -d "$PWD/target/installer.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+exec 8>"$stage/.basic-r-work"
+python3 -B scripts/scratch.py "$stage" 8
 root="$stage/root"
 app="$root/BASIC-R.app"
 pkg="$stage/BASIC-R.pkg"

@@ -7,13 +7,19 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-16.4.app ]]; then
 fi
 mkdir -p target
 run=$(mktemp -d "$PWD/target/checks-XXXXXX")
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$run/helpers/cargo}"
+exec 8>"$run/.basic-r-work"
+python3 -B scripts/scratch.py "$run" 8
+if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+    export CARGO_TARGET_DIR="$run/helpers/cargo"
+    export CARGO_INCREMENTAL=0
+fi
 if [[ -z "${BASIC_R_BUILD_ROOT:-}" && ! -d .cache/ghostty ]]; then
     export BASIC_R_BUILD_ROOT="$run/helpers/inputs"
 fi
 export WB_BUNDLE="${WB_BUNDLE:-$run/helpers/BASIC-R.app}"
 finish_checks() {
     rm -rf -- "$run/helpers"
+    unlink "$run/.basic-r-work"
     python3 -B scripts/cleanup.py --finish-run "$run"
 }
 trap finish_checks EXIT

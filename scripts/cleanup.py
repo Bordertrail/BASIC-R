@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 from bundle import NAME
+import scratch
 from version import FIRST, NOTES, PREFIX
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -265,6 +266,7 @@ def prune_development(root, apply):
 
 
 def prune_intermediates(root, apply):
+    scratch.prune(root, apply)
     dist = root / "dist"
     with locked(dist):
         prune_development(root, apply)
