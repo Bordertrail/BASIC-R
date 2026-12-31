@@ -701,17 +701,14 @@ impl Workbench {
                 self.shells[0].view.focus_handle(cx).focus(w, cx);
                 true
             }
+            // Cursor-home can put the next progress report on top of LEFT.
+            // Verify the rendered inverse run (not just the PTY echo of its
+            // escape sequence) before typing the persistent pane marker.
             3 => {
-                d.probe(c"LEFT", c"RIGHT", true)
-                    && d.fixture_binding(
-                        c"text:\\x1b[?1000h\\x1b[1;1H\\x1b[7m中文Search\\x1b[0m plain\\r",
-                    )
+                d.fixture_binding(c"text:\\x1b[?1000h\\x1b[1;1H\\x1b[7m中文Search\\x1b[0m plain\\r")
             }
-            5 => {
-                d.fixture_pointer(5)
-                    && d.fixture_binding(c"text:\\x1b[?1000l\\r")
-                    && fire!(menu::SplitRight)
-            }
+            4 => d.fixture_pointer(5) && d.probe(c"LEFT", c"RIGHT", true),
+            5 => d.fixture_binding(c"text:\\x1b[?1000l\\r") && fire!(menu::SplitRight),
             9 => {
                 let c = ghostty_host::status::split_colors();
                 let valid =
@@ -801,7 +798,9 @@ impl Workbench {
                 eprintln!("AX progress={accessible}");
                 let isolated = isolated && accessible;
                 eprintln!("Progress isolated={isolated}");
-                isolated && d.panes[&1].fixture_binding(c"text:\\x1b]9;4;2;56\\x07\\r")
+                isolated
+                    && d.panes[&0].probe(c"LEFT", c"RIGHT", false)
+                    && d.panes[&1].fixture_binding(c"text:\\x1b]9;4;2;56\\x07\\r")
             }
             28 => {
                 let overlay = d.panes[&0].resize_overlay();
@@ -823,7 +822,7 @@ impl Workbench {
             32 => {
                 let cleared = d.leaves().all(|p| p.progress().is_none());
                 eprintln!("Progress cleared={cleared}");
-                cleared
+                cleared && d.panes[&0].probe(c"LEFT", c"RIGHT", false)
             }
             24 => d.active == 1 && d.fixture_binding(c"resize_split:left,17"),
             26 => d.tree.layout().dividers[0].ratio < 0.5 && d.fixture_binding(c"equalize_splits"),
@@ -873,7 +872,7 @@ impl Workbench {
                 let same = d.fixture_pid() == *origin_pid;
                 let left = d.probe(c"LEFT", c"RIGHT", false);
                 eprintln!("Split before tab same_pid={same} left_visible={left}");
-                d.primary() && !d.multiple() && same && d.fixture_binding(c"new_tab")
+                d.primary() && !d.multiple() && same && left && d.fixture_binding(c"new_tab")
             }
             60 => {
                 self.pages.selected == Some(0)
