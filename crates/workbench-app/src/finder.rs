@@ -171,7 +171,6 @@ pub(super) struct Finder {
     selection: Option<(PathBuf, usize)>,
     scroll: ScrollHandle,
     pub context: Rc<Vec<workbench_services::search::PreviewLine>>,
-    progress: Arc<std::sync::Mutex<Option<Results>>>,
     preferred: Vec<PathBuf>,
     context_id: u64,
     preview_pending: bool,
@@ -206,7 +205,6 @@ impl Finder {
             selection: None,
             scroll: ScrollHandle::new(),
             context: Default::default(),
-            progress: Default::default(),
             preferred: vec![],
             context_id: 0,
             preview_pending: false,
@@ -236,7 +234,6 @@ impl Finder {
         self.context_id += 1;
         self.context = Default::default();
         self.results = Default::default();
-        self.progress = Default::default();
         // Recent text hits belong to this project, including across sheets.
         self.selection = None;
         self.selected = 0;
@@ -440,8 +437,6 @@ impl Workbench {
         } else {
             self.browser.navigation.recent().to_vec()
         };
-        f.progress = Default::default();
-        let progress = f.progress.clone();
         let needs_index = !query.text && (!query.pattern.trim().is_empty() || recent.is_empty());
         let index = if needs_index && f.refreshed {
             f.index.clone()
@@ -472,21 +467,36 @@ impl Workbench {
                 ghostty_host::search_metrics::started();
             }
             let stop = cancel.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(index) = index {
-                        return index.lookup(&query.pattern, &query.folder, &stop);
-                    }
-                    query.run_with(&root, &recent, &stop, |results| {
-                        #[cfg(all(feature = "startup-metrics", not(debug_assertions)))]
-                        ghostty_host::search_metrics::first();
-                        if let Ok(mut slot) = progress.lock() {
-                            *slot = Some(results.clone())
-                        }
-                    })
+            // The reader publishes complete snapshots, so only the newest
+            // progress message matters. Wake GPUI directly on the first hit
+            // without blocking the scanner or waiting for the input timer.
+            let (progress, updates) = async_channel::bounded(1);
+            let scan = cx.background_executor().spawn(async move {
+                if let Some(index) = index {
+                    return index.lookup(&query.pattern, &query.folder, &stop);
+                }
+                query.run_with(&root, &recent, &stop, |results| {
+                    #[cfg(all(feature = "startup-metrics", not(debug_assertions)))]
+                    ghostty_host::search_metrics::first();
+                    let _ = progress.force_send(results.clone());
                 })
-                .await;
+            });
+            while let Ok(results) = updates.recv().await {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if updates.is_closed() {
+                    break;
+                }
+                if this
+                    .update(cx, |s, cx| s.show_results(results, cx))
+                    .is_err()
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+            let result = scan.await;
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -501,6 +511,7 @@ impl Workbench {
                         s.finder.preview_pending = false;
                         s.finder.preview_error = None;
                         s.finder.error = Some(language::search_error(error));
+                        s.sync_search(cx);
                     }
                 }
                 cx.notify();
@@ -558,17 +569,6 @@ impl Workbench {
         }
         if self.modal == Some(Modal::Finder) && self.poll_search_sheet(w, cx) {
             return;
-        }
-        if self.modal == Some(Modal::Finder) && self.finder.pending {
-            let newest = self
-                .finder
-                .progress
-                .try_lock()
-                .ok()
-                .and_then(|mut slot| slot.take());
-            if let Some(results) = newest {
-                self.show_results(results, cx)
-            }
         }
         if self.modal == Some(Modal::Palette) {
             return self.poll_palette(w, cx);
