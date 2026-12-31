@@ -419,20 +419,24 @@ impl Workbench {
                 fs::create_dir(self.session.root.join("node_modules")).unwrap();
                 self.open_finder(QUERY.to_owned(), w, cx);
             }
-            42 | 46 | 50 | 54 => {
-                if !f.folder.fixture_folder(false) || hits.len() != 3 {
-                    return false;
-                }
-                button("folder", cx);
-            }
-            43 | 44 | 47 | 48 | 51 | 52 | 55 | 56 => {
+            42..=44 | 46..=48 | 50..=52 | 54..=56 => {
                 let target = match n {
-                    43 | 44 => self.session.root.join(DIR),
-                    47 | 48 => PathBuf::from(std::env::var_os("WB_SEARCH_OUTSIDE").unwrap()),
-                    51 | 52 => self.session.root.join("node_modules"),
+                    42..=44 => self.session.root.join(DIR),
+                    46..=48 => PathBuf::from(std::env::var_os("WB_SEARCH_OUTSIDE").unwrap()),
+                    50..=52 => self.session.root.join("node_modules"),
                     _ => self.session.root.clone(),
                 };
-                return f.folder.fixture_folder_target(&target, n.is_multiple_of(2));
+                if matches!(n, 42 | 46 | 50 | 54) {
+                    if !f.folder.fixture_folder(false) || hits.len() != 3 {
+                        return false;
+                    }
+                    if std::env::var_os("WB_SEARCH_CONFIRM").is_some() {
+                        assert!(f.folder.fixture_folder_target(&target, false));
+                    }
+                    button("folder", cx);
+                } else {
+                    return f.folder.fixture_folder_target(&target, n.is_multiple_of(2));
+                }
             }
             45 => {
                 if f.query.folder != DIR || !f.folder.fixture_folder(false) {

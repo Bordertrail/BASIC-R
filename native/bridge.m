@@ -1083,7 +1083,15 @@ static void restoreInput(WBTerminal *v);
     NSRect screen=[self.window convertRectToScreen:[self convertRect:rect toView:nil]];
     if(self.imeTest && self.hasMarkedText){
         self.rects++;
-        if(!NSIntersectsRect(NSInsetRect(screen,-0.5,0),[self.window convertRectToScreen:[self convertRect:self.bounds toView:nil]])) self.invalidRects++;
+        if(!NSIntersectsRect(NSInsetRect(screen,-0.5,0),[self.window convertRectToScreen:[self convertRect:self.bounds toView:nil]])){
+            self.invalidRects++;
+#ifdef WB_FIXTURES
+            fprintf(stderr,"IME outside range=%lu,%lu x=%.2f y=%.2f w=%.2f h=%.2f bounds=%.2fx%.2f cells=%ux%u scale=%.1f\n",
+                (unsigned long)r.location,(unsigned long)r.length,rect.origin.x,rect.origin.y,
+                NSWidth(rect),NSHeight(rect),NSWidth(self.bounds),NSHeight(self.bounds),
+                (unsigned)size.cell_width_px,(unsigned)size.cell_height_px,scale);
+#endif
+        }
     }
     return screen;
 }

@@ -7,6 +7,9 @@ extern int wb_shift_event(WBShift *,uint16_t,bool,double);
 @property NSInteger lineLimit, minimumLines;
 @property BOOL choosingFolder;
 @property(copy) NSString *folderChoice;
+#ifdef WB_FIXTURES
+@property(copy) NSString *fixtureFolderTarget;
+#endif
 @property BOOL fileFindEnabled, fileFindPending;
 @property(weak) WBQuery *tabPeer;
 @property BOOL branchFilter, plainField, appearanceField;
@@ -710,15 +713,26 @@ bool wb_search_folder(void *ptr,const char *path,const char *title){
         panel.canChooseDirectories=YES;
         panel.allowsMultipleSelection=NO;
         panel.directoryURL=start;
+#ifdef WB_FIXTURES
+        // Remote NSOpenPanel can report a new directoryURL while its Open
+        // button still selects the previous folder. Set up the disposable
+        // starting directory before presenting the sheet, never accept it here.
+        if(testing && getenv("WB_SEARCH_CONFIRM") && weak.fixtureFolderTarget)
+            panel.directoryURL=[NSURL fileURLWithPath:weak.fixtureFolderTarget isDirectory:YES];
+#endif
         [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse result){
             weak.choosingFolder=NO;
             if(result==NSModalResponseOK && weak.window==window && window.sheetParent){
                 weak.folderChoice=panel.URL.URLByStandardizingPath.path;
 #ifdef WB_FIXTURES
                 if(testing && getenv("WB_SEARCH_TEST"))
-                    fprintf(stderr,"Search directory confirmed=%d\n",weak.folderChoice.length>0);
+                    fprintf(stderr,"Search directory confirmed=%d\n",weak.folderChoice.length>0 &&
+                        [weak.folderChoice isEqual:weak.fixtureFolderTarget]);
 #endif
             }
+#ifdef WB_FIXTURES
+            weak.fixtureFolderTarget=nil;
+#endif
         }];
     });
     return true;
@@ -735,13 +749,18 @@ void wb_search_folder_result(void *ptr,void *output,void (*receive)(void *,const
 bool wb_fixture_folder_target(void *ptr,const char *path,bool accept){
     WBQuery *field=(__bridge WBQuery *)ptr;
     NSWindow *child=field.window.attachedSheet;
-    if(!testing || !getenv("WB_SEARCH_TEST") || !field.choosingFolder ||
-       ![child isKindOfClass:NSOpenPanel.class] || !child.visible)return false;
+    if(!testing || !getenv("WB_SEARCH_TEST"))return false;
+    NSURL *dir=[NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+    if(!accept && getenv("WB_SEARCH_CONFIRM") && field.window.sheetParent && !field.choosingFolder && !child){
+        field.fixtureFolderTarget=dir.URLByStandardizingPath.path;
+        return true;
+    }
+    if(!field.choosingFolder || ![child isKindOfClass:NSOpenPanel.class] || !child.visible)return false;
     NSOpenPanel *panel=(NSOpenPanel *)child;
     if(!panel.canChooseDirectories || panel.canChooseFiles || panel.allowsMultipleSelection)return false;
-    NSURL *dir=[NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
     if(accept && ![panel.directoryURL.URLByStandardizingPath.path isEqual:dir.URLByStandardizingPath.path])return false;
     if(accept && getenv("WB_SEARCH_CONFIRM")){
+        if(![field.fixtureFolderTarget isEqual:dir.URLByStandardizingPath.path])return false;
         fprintf(stderr,"Search directory awaiting actual confirmation\n");
         return true;
     }

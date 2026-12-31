@@ -257,7 +257,10 @@ static int wbCandidatePages(WBTerminal *v,unsigned elapsed,NSString *prefix){
     };
     const unsigned count=sizeof(keys)/sizeof(*keys), interval=4;
     unsigned i=elapsed/interval;
-    if(v.stable<5 || v.testCommit || v.invalidRects || i>count+5)return -1;
+    if(v.stable<5 || v.testCommit || v.invalidRects || i>count+5){
+        fprintf(stderr,"IME paging stopped index=%u stable=%u rects=%u invalid=%u\n",i,v.stable,v.rects,v.invalidRects);
+        return -1;
+    }
     if(i<count && elapsed%interval!=0)return 0;
     if(!elapsed){
         NSMutableSet *visible=[NSMutableSet set];
@@ -317,11 +320,18 @@ static int wbCandidatePages(WBTerminal *v,unsigned elapsed,NSString *prefix){
 }
 int wb_ime_step(void *ptr, unsigned step) {
     WBTerminal *v=(__bridge WBTerminal *)ptr;
-    if(!testing || !v.imeTest || !v.surface || !wb_ready(ptr)) return -1;
+    if(!testing || !v.imeTest || !v.surface || !wb_ready(ptr)){
+        fprintf(stderr,"IME terminal unavailable step=%u attached=%d responder=%d\n",
+                step,!!v.window,v.window.firstResponder==v);
+        return -1;
+    }
     NSTextInputContext *ctx=v.inputContext;
     const char *mode=getenv("WB_PINYIN_KEYS");
     bool local=mode!=NULL, verifyPages=local && strcmp(mode,"pages")==0;
-    if(local && (!NSApp.active || !v.window.keyWindow))return -1;
+    if(local && (!NSApp.active || !v.window.keyWindow)){
+        fprintf(stderr,"IME focus lost step=%u active=%d key=%d\n",step,NSApp.active,v.window.keyWindow);
+        return -1;
+    }
     if(step==0){
         fprintf(stderr,"IME key=%d screens=%lu scale=%.1f available=%d\n",v.window.isKeyWindow,
             (unsigned long)NSScreen.screens.count,v.window.backingScaleFactor,[ctx.keyboardInputSources containsObject:pinyinID]);
@@ -330,7 +340,10 @@ int wb_ime_step(void *ptr, unsigned step) {
         ctx.selectedKeyboardInputSource=pinyinID;
         return 0;
     }
-    if(![ctx.selectedKeyboardInputSource isEqual:pinyinID]) return -1;
+    if(![ctx.selectedKeyboardInputSource isEqual:pinyinID]){
+        fprintf(stderr,"IME input source changed step=%u\n",step);
+        return -1;
+    }
     if(step==1) return 0;
     NSString *target=[@"abc" stringByAppendingString:[@"" stringByPaddingToLength:100 withString:@"中文" startingAtIndex:0]];
     if(local){
