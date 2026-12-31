@@ -26,9 +26,9 @@ impl Workbench {
     }
 
     pub(crate) fn rebase_edit_checkpoint(&mut self) {
-        if self.unsaved() && !self.source.composing() && !self.editor.saving {
-            self.persist_edit(true);
-        } else if !self.unsaved() {
+        if self.unsaved() {
+            self.request_edit_checkpoint();
+        } else {
             self.clear_edit_checkpoint();
         }
     }
@@ -39,12 +39,22 @@ impl Workbench {
     pub(super) fn checkpoint_after_save(&mut self) {
         if !self.editor.dirty {
             self.clear_edit_checkpoint();
-        } else if !self.source.composing() {
-            self.persist_edit(false);
+        } else {
+            self.request_edit_checkpoint();
         }
     }
 
-    fn persist_edit(&mut self, moved: bool) {
+    // An asynchronous move can finish during composition. Cancelling the
+    // marked text may not advance the revision, so queue the move itself.
+    fn request_edit_checkpoint(&mut self) {
+        let now = Instant::now();
+        self.editor.checkpoint.pending = Some((now, now));
+        if !self.editor.saving && !self.source.composing() {
+            self.persist_edit();
+        }
+    }
+
+    fn persist_edit(&mut self) {
         let Some(doc) = self
             .browser
             .document
@@ -57,7 +67,7 @@ impl Workbench {
         let Some(slot) = state
             .slot
             .as_ref()
-            .filter(|_| !moved)
+            .filter(|s| s.relative_path() == doc.path)
             .cloned()
             .or_else(|| self.session.editor_slot(&doc.path))
         else {
@@ -67,9 +77,14 @@ impl Workbench {
             self.notice = tr("无法读取编辑内容，未保存").into();
             return;
         };
-        let old = state.slot.replace(slot.clone());
+        // Retire the previous file only after writing the new one. Reusing
+        // the same slot for a later revision must never clear it.
+        let old = state
+            .slot
+            .replace(slot.clone())
+            .filter(|previous| !Arc::ptr_eq(previous, &slot));
         self.session
-            .checkpoint_edit(slot, Some((doc.baseline(), text)), old.filter(|_| moved));
+            .checkpoint_edit(slot, Some((doc.baseline(), text)), old);
         state.pending = None;
     }
 
@@ -78,7 +93,7 @@ impl Workbench {
             return;
         }
         if !self.editor.dirty {
-            if changed {
+            if changed || self.editor.checkpoint.pending.is_some() {
                 self.clear_edit_checkpoint();
             }
             return;
@@ -95,7 +110,7 @@ impl Workbench {
             last.elapsed() >= Duration::from_millis(350)
                 || first.elapsed() >= Duration::from_secs(2)
         }) {
-            self.persist_edit(false);
+            self.persist_edit();
         }
     }
 }

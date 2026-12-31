@@ -201,15 +201,18 @@ bool wb_fixture_editor_draft(void *ptr){
 }
 bool wb_fixture_source_mark(void *ptr,bool begin){
     WBSourceView *editor=wb_source(ptr);
-    if(!testing || !editor.window.keyWindow || !editor.editable)return false;
+    // The recovery test directly delivers an NSTextInputClient transaction.
+    // The window-find test still requires the real key window and responder.
+    bool direct=getenv("WB_DRAFT_RESTORE")!=NULL;
+    if(!testing || !editor.editable || (!direct && !editor.window.keyWindow))return false;
     if(begin){
-        if(editor.hasMarkedText || ![editor.window makeFirstResponder:editor])return false;
+        if(editor.hasMarkedText || (!direct && ![editor.window makeFirstResponder:editor]))return false;
         [editor setSelectedRange:NSMakeRange(editor.string.length,0)];
         [editor setMarkedText:@"pin" selectedRange:NSMakeRange(3,0)
              replacementRange:NSMakeRange(NSNotFound,0)];
         return editor.hasMarkedText;
     }
-    if(editor.window.firstResponder!=editor || !editor.hasMarkedText)return false;
+    if((!direct && editor.window.firstResponder!=editor) || !editor.hasMarkedText)return false;
     [editor insertText:@"" replacementRange:editor.markedRange];
     return !editor.hasMarkedText;
 }

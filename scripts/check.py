@@ -357,7 +357,9 @@ def _check(mode, count, markers, workspace=None, resume=False, splits=False, ord
         if workspace:
             env["WB_TEST_STATE"] = str(workspace / "state")
         env.pop("WB_FILES_ROUTING",None)
-        if file_ui and args.files_routing:
+        # Crash recovery needs a populated editor, not keyboard ownership.
+        # Keep the separate --files run (also in --all) on the AppKit monitor.
+        if crash or (file_ui and args.files_routing):
             env["WB_FILES_ROUTING"]="1"
         env.pop("WB_POSITION_TEST",None)
         if position:
@@ -1520,7 +1522,8 @@ if args.checkpoint or args.all:
         raise SystemExit(0)
 if args.crash or args.all:
     with tempfile.TemporaryDirectory(prefix="Workbench crash ") as directory:
-        check("--files-check",3,["Files deferred=true resumed=true"],Path(directory),crash=True)
+        check("--files-check",3,["Files deferred=true resumed=true",
+              "Find routed_preview=true monitor=untested"],Path(directory),crash=True)
         base = Path(directory)
         draft, = (base / "state/editor-recovery").glob("*.draft")
         record = draft.read_bytes()
@@ -1559,11 +1562,19 @@ if args.crash or args.all:
         with draft.open("xb") as f:
             draft.chmod(0o600)
             f.write(record)
+        check("--restore-files",2,restored+["Draft moved=true marked_cancelled=true dirty=true"],
+              base,resume=True,draft_restore="move-marked")
+        moved = source.with_name("改名后.txt")
+        migrated = list(draft.parent.glob("*.draft"))
+        # Only the final path-bound SHA-256 checksum should change.
+        if (source.exists() or moved.read_bytes()!=original or draft.exists() or len(migrated)!=1
+                or migrated[0].read_bytes()[:-32]!=record[:-32]):
+            raise SystemExit("A rename during composition lost the draft or kept marked text")
         check("--restore-files",2,restored+["Draft recovered=true external=false saved=true"],
-              base,resume=True,draft_restore="save")
-        if draft.exists() or source.read_bytes()!="崩溃前未保存的变更😀\r\ne\u0301\r\n".encode("utf-8-sig"):
+              base,resume=True,draft_restore="save-moved")
+        if any(draft.parent.glob("*.draft")) or moved.read_bytes()!="崩溃前未保存的变更😀\r\ne\u0301\r\n".encode("utf-8-sig"):
             raise SystemExit("Draft cleanup, BOM or line endings")
-        print("Crash draft confirmed private=true conflict=true discard=true saved=true cleaned=true",flush=True)
+        print("Crash draft confirmed private=true conflict=true discard=true moved=true saved=true cleaned=true",flush=True)
     with tempfile.TemporaryDirectory(prefix="Workbench interrupted windows ") as directory:
         base=Path(directory)
         if check("--windows-check",8,["Catalog minimized=true selected=true reused=true parked_forgotten=true",

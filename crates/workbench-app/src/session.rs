@@ -549,6 +549,43 @@ mod tests {
     use workbench_core::Layout;
 
     #[test]
+    fn occupied_rename_destination_preserves_both_drafts() -> io::Result<()> {
+        use std::{fs, path::Path};
+        use workbench_services::files::Document;
+
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let store = Store::new(base.join("state"));
+        let root = base.join("项目");
+        fs::create_dir(&root)?;
+        let old = Path::new("原名.txt");
+        let new = Path::new("新名.txt");
+        fs::write(root.join(old), "磁盘内容")?;
+        let previous = Arc::new(store.editor_slot(&root, old)?);
+        previous.write(&Document::read(&root, old)?.baseline(), "原窗口😀")?;
+        fs::rename(root.join(old), root.join(new))?;
+        let disk = Document::read(&root, new)?;
+        let other = store.editor_slot(&root, new)?;
+        other.write(&disk.baseline(), "另一窗口")?;
+        let edit = Edit {
+            slot: Arc::new(store.editor_slot(&root, new)?),
+            content: Some((disk.baseline(), "后续输入".into())),
+            retired: vec![previous],
+        };
+        assert!(edit.flush().is_err());
+        drop(other);
+        let before = store.editor_slot(&root, old)?;
+        let saved = before.recover(&Document::read(&root, old))?.unwrap();
+        assert!(saved.conflict);
+        assert_eq!(saved.text, "原窗口😀");
+        let after = store.editor_slot(&root, new)?;
+        assert_eq!(after.recover(&Ok(disk))?.unwrap().text, "另一窗口");
+        assert!(!root.join(old).exists());
+        assert_eq!(fs::read_to_string(root.join(new))?, "磁盘内容");
+        Ok(())
+    }
+
+    #[test]
     fn direct_open_accepts_recent_or_saved_but_not_unrelated_projects() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;

@@ -5,6 +5,12 @@ impl Workbench {
         let file = Path::new("源代码/例子.txt");
         if self.mode == Mode::RestoreFiles {
             let draft = std::env::var("WB_DRAFT_RESTORE").ok();
+            let moved = Path::new("源代码/改名后.txt");
+            let file = if draft.as_deref() == Some("save-moved") {
+                moved
+            } else {
+                file
+            };
             if step == 4 {
                 if self.tools.visible
                     && self.tools.tasks_visible
@@ -30,7 +36,26 @@ impl Workbench {
                         eprintln!("Tabs restored=true active=true");
                     }
                 }
-                if draft.as_deref() == Some("fast-save") {
+                if draft.as_deref() == Some("move-marked") {
+                    assert!(self.editor.dirty);
+                    assert_eq!(
+                        self.source.text().as_deref(),
+                        Some("崩溃前未保存的变更😀\ne\u{301}\n")
+                    );
+                    assert!(self.source.fixture_source_mark(true));
+                    // A rename started earlier can finish while the IME owns
+                    // a marked range. Deliver its real on-disk result now.
+                    let dest = self.session.root.join(moved);
+                    assert!(!dest.exists());
+                    std::fs::rename(self.session.root.join(file), dest).unwrap();
+                    self.apply_move(file, Some(moved), cx);
+                    assert!(self.source.composing());
+                    self.poll_editor(cx);
+                    assert!(self.source.fixture_source_mark(false));
+                    self.source.reveal(4, 2);
+                    self.poll_editor(cx);
+                    self.remember_files();
+                } else if draft.as_deref() == Some("fast-save") {
                     assert!(!self.unsaved());
                     assert!(self.source.fixture_editor_draft());
                     std::fs::write(self.session.root.join(file), "外部修改").unwrap();
@@ -57,7 +82,18 @@ impl Workbench {
                 if self.editor.saving {
                     return;
                 }
-                if case == "fast-save" {
+                if case == "move-marked" {
+                    self.poll_editor(cx);
+                    if step < 7 {
+                        return;
+                    }
+                    assert!(self.editor.dirty && !self.source.composing());
+                    assert_eq!(
+                        self.source.text().as_deref(),
+                        Some("崩溃前未保存的变更😀\ne\u{301}\n")
+                    );
+                    eprintln!("Draft moved=true marked_cancelled=true dirty=true");
+                } else if case == "fast-save" {
                     assert!(self.editor.dirty && self.unsaved() && self.browser.error.is_some());
                     assert_eq!(
                         std::fs::read_to_string(self.session.root.join(file)).unwrap(),

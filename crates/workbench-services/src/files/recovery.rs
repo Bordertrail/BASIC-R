@@ -63,6 +63,11 @@ impl Store {
 }
 
 impl Slot {
+    /// Relative to the workspace that owns this editor and slot.
+    pub fn relative_path(&self) -> &Path {
+        &self.relative
+    }
+
     fn directory(&self, create: bool) -> io::Result<&Path> {
         let dir = self.file.parent().unwrap();
         if create {

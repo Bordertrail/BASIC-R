@@ -311,6 +311,20 @@ impl Scenario {
             terminal.request_test_frame();
             return;
         }
+        // Step 22 sends a real Command-F through the local event monitor.
+        // Wait for the test window before closing its existing find bar.
+        if mode == Mode::Files
+            && self.step == 21
+            && std::env::var_os("WB_FILES_ROUTING").is_none()
+            && (!w.is_window_active() || cx.active_window() != Some(w.window_handle()))
+            && self.retries < 60
+        {
+            if self.retries == 0 {
+                eprintln!("Preview find waiting for its key window");
+            }
+            self.retries += 1;
+            return;
+        }
         if mode == Mode::Files
             && matches!(self.step, 21 | 26)
             && !s.search.check_find(false)
