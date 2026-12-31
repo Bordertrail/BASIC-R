@@ -185,6 +185,28 @@ def prune_runs(target, apply, keep=0):
             shutil.rmtree(run)
 
 
+def finish_run(target, run):
+    """Keep only explicitly captured screenshots and their matching log."""
+    if run.parent != target or not re.fullmatch(r"checks-[a-zA-Z0-9]{6}", run.name):
+        raise ValueError("Unexpected check directory")
+    with locked(target):
+        # A matching directory name alone must never authorize deletion.
+        record = scratch.identity(run)
+        marker = run / scratch.MARK
+        if (not record or (run / STAMP).exists() or (run / STAMP).is_symlink()
+                or marker.is_symlink() or not marker.is_file()
+                or marker.stat().st_size != len(record) or marker.read_bytes() != record):
+            raise ValueError("Unregistered check directory")
+        captures = run / "screenshots"
+        retained = (captures.is_dir() and not captures.is_symlink()
+                    and any(p.is_file() and not p.is_symlink() for p in captures.rglob("*.png")))
+        prune_runs(target, True)
+        if retained:
+            complete(run, "checks")
+        else:
+            shutil.rmtree(run)
+
+
 def prune_sources(base, apply, keep=2):
     local(base)
     files = sorted((p for p in base.glob("BASIC-R-source-*.tar.gz")
@@ -330,13 +352,7 @@ def main():
         prune_intermediates(ROOT, True)
         return
     if args.finish_run:
-        run = args.finish_run.absolute()
-        local(run)
-        if run.parent != target or not re.fullmatch(r"checks-[a-zA-Z0-9_]+", run.name):
-            parser.error("Unexpected check directory")
-        with locked(target):
-            complete(run, "checks")
-            prune_runs(target, True, keep=1)
+        finish_run(target, args.finish_run.absolute())
         return
     if not args.apply:
         print("Preview only. Use --apply to expire managed outputs.")

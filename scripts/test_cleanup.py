@@ -246,6 +246,53 @@ class Retention(unittest.TestCase):
         self.assertTrue(live.is_dir())
         self.assertEqual(len(list(self.root.glob("checks-*"))), 1)
 
+    def test_plain_checks_and_empty_capture_runs_leave_no_log(self):
+        target = self.root / "target"
+        for empty in (False, True):
+            with self.subTest(empty_capture_directory=empty):
+                run = target / "checks-ABC123"
+                run.mkdir(mode=0o700, parents=True)
+                with scratch.active(self.root, run), (run / "verify.log").open("w") as log:
+                    log.write("checking")
+                    if empty:
+                        (run / "screenshots").mkdir()
+                    cleanup.finish_run(target, run)
+                self.assertFalse(run.exists())
+
+    def test_only_latest_explicit_screenshots_survive_until_cleanup(self):
+        target = self.root / "target"
+        first = target / "checks-first1"
+        second = target / "checks-other2"
+        for run in (first, second):
+            run.mkdir(mode=0o700, parents=True)
+            with scratch.active(self.root, run):
+                image = run / "screenshots/splits/page.png"
+                image.parent.mkdir(parents=True)
+                image.write_bytes(b"image")
+                (run / "verify.log").write_text("matches")
+                cleanup.finish_run(target, run)
+            self.assertTrue(image.exists())
+            self.assertEqual((run / "verify.log").read_text(), "matches")
+        self.assertFalse(first.exists())
+        cleanup.prune_intermediates(self.root, True)
+        self.assertFalse(second.exists())
+
+    def test_finish_cannot_remove_unregistered_or_redirected_directory(self):
+        target = self.root / "target"
+        folder = target / "checks-notour"
+        folder.mkdir(mode=0o700, parents=True)
+        (folder / "document").write_text("untouched")
+        link = target / "checks-alias1"
+        link.symlink_to(folder, target_is_directory=True)
+        for path in (folder, link):
+            with self.assertRaises(ValueError):
+                cleanup.finish_run(target, path)
+        (folder / scratch.MARK).write_bytes(b"wrong")
+        with self.assertRaises(ValueError):
+            cleanup.finish_run(target, folder)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual((folder / "document").read_text(), "untouched")
+
     def test_source_build_failure_removes_extraction(self):
         with patch.object(archive_source, "archive", side_effect=ValueError("test")):
             with self.assertRaises(ValueError):
