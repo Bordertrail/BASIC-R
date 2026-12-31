@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 import bundle
+import cleanup
 import install_local
 from unittest.mock import patch
 
@@ -102,6 +103,12 @@ class LocalInstallTest(unittest.TestCase):
         exe.parent.mkdir(parents=True)
         exe.write_text(name)
         exe.chmod(0o755)
+        for relative in install_local.EXECUTABLES:
+            helper = app / "Contents" / relative
+            if helper != exe:
+                helper.parent.mkdir(parents=True, exist_ok=True)
+                helper.write_text("helper")
+                helper.chmod(0o755)
         (exe.parent / "ghostty").symlink_to(exe.name)
         (exe.parent.parent / "Info.plist").write_bytes(plistlib.dumps({
             "CFBundleIdentifier": bundle.IDENTIFIER, "CFBundleExecutable": "BASIC-R",
@@ -115,6 +122,59 @@ class LocalInstallTest(unittest.TestCase):
 
     def install(self, source, digest=None):
         return install_local.install(source, self.apps, self.backups, digest)
+
+    def test_signed_but_nonexecutable_copy_is_not_installable(self):
+        with patch.object(install_local.subprocess, "run") as sign:
+            install_local.verify(self.new)
+            sign.assert_called_once()
+            sign.reset_mock()
+            for relative in install_local.EXECUTABLES:
+                with self.subTest(path=relative):
+                    helper = self.new / "Contents" / relative
+                    helper.chmod(0o644)
+                    with self.assertRaisesRegex(ValueError, "Invalid release executable"):
+                        self.install(self.new)
+                    helper.chmod(0o755)
+            sign.assert_not_called()
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.backups.exists())
+
+    def test_missing_or_redirected_search_helper_is_rejected(self):
+        folder = self.new / "Contents/MacOS"
+        helper = folder / "basic-r-rg"
+        helper.unlink()
+        with self.assertRaisesRegex(ValueError, "basic-r-rg"):
+            install_local.verify(self.new)
+        helper.symlink_to(self.old / "Contents/MacOS/basic-r-rg")
+        with self.assertRaisesRegex(ValueError, "basic-r-rg"):
+            install_local.verify(self.new)
+        self.assertEqual(helper.read_text(), "helper")
+
+    def test_redirected_dock_plugin_directory_is_rejected(self):
+        plugins = self.new / "Contents/PlugIns"
+        plugins.rename(self.root / "saved")
+        plugins.symlink_to(self.old / "Contents/PlugIns", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "BASICRDockTile"):
+            install_local.verify(self.new)
+
+    @patch.object(cleanup, "in_use", return_value=False)
+    @patch.object(install_local.subprocess, "run")
+    def test_broken_helper_cannot_evict_working_rollback(self, sign, in_use):
+        dist = self.root / "dist"
+        releases = [self.make(f"dist/release-{n}") for n in (111, 112, 113)]
+        for app in releases:
+            pkg = app.parent / cleanup.PKG
+            pkg.write_text("pkg")
+            cleanup.complete(app.parent, f"{install_local.verify(app)} {cleanup.sha(pkg)}")
+        helper = releases[-1] / "Contents/MacOS/basic-r-rg"
+        helper.chmod(0o644)
+        kept = cleanup.retain_versions(dist, install_local.verify, True)
+        self.assertCountEqual(kept.values(), releases[:2])
+        self.assertTrue(all(app.is_dir() for app in releases))
+        helper.chmod(0o755)
+        kept = cleanup.retain_versions(dist, install_local.verify, True)
+        self.assertCountEqual(kept.values(), releases[1:])
+        self.assertFalse(releases[0].exists())
 
     def test_bad_executable_or_redirected_output(self):
         self.target.symlink_to(self.old)

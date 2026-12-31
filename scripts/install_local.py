@@ -19,6 +19,18 @@ import scratch
 
 APPLICATIONS = Path("/Applications")
 ARCHIVE = Path(__file__).resolve().parents[1] / "dist" / "rollback"
+# Use the real paths from the pinned Sparkle framework, not its public symlinks.
+SPARKLE = "Frameworks/Sparkle.framework/Versions/B"
+EXECUTABLES = (
+    "MacOS/BASIC-R",
+    "MacOS/basic-r-rg",
+    "PlugIns/BASICRDockTile.plugin/Contents/MacOS/BASICRDockTile",
+    f"{SPARKLE}/Sparkle",
+    f"{SPARKLE}/Autoupdate",
+    f"{SPARKLE}/Updater.app/Contents/MacOS/Updater",
+    f"{SPARKLE}/XPCServices/Downloader.xpc/Contents/MacOS/Downloader",
+    f"{SPARKLE}/XPCServices/Installer.xpc/Contents/MacOS/Installer",
+)
 
 
 def binary_path(app):
@@ -34,9 +46,16 @@ def verify(app):
     if (info.get("CFBundleName") != "BASIC-R" or info.get("CFBundleDisplayName") != "BASIC-R"
             or info.get("CFBundlePackageType") != "APPL"):
         raise ValueError("Unexpected release identity")
-    if (binary.parent.is_symlink() or binary.is_symlink() or not binary.is_file()
-            or not os.access(binary, os.X_OK)
-            or os.readlink(binary.parent / "ghostty") != "BASIC-R"):
+    # A valid signature survives chmod -x. An unusable copy must never
+    # displace a working rollback, even if its checksum still matches.
+    contents = app.resolve() / "Contents"
+    for relative in EXECUTABLES:
+        path = contents / relative
+        if (not path.is_file() or path.resolve() != path
+                or not os.access(path, os.R_OK | os.X_OK)):
+            raise ValueError(f"Invalid release executable: {relative}")
+    alias = binary.parent / "ghostty"
+    if not alias.is_symlink() or os.readlink(alias) != "BASIC-R":
         raise ValueError("Invalid executable layout")
     content = binary.read_bytes()
     if any(k in content for k in (b"M0 created=", b"WB_SCREENSHOTS", b"WBStartup ",
