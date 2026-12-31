@@ -226,6 +226,12 @@ def validate(project,cases,output):
     frames={}
     lines = output.splitlines()
     for line in lines:
+        if line.startswith("Runtime blocked "):
+            match = re.fullmatch(
+                r"Runtime blocked i=(\d+) step=\d+ key_target=(?:true|false) marker=(?:true|false)", line)
+            if not match or int(match[1]) >= len(cases):
+                return ["invalid runtime timeout record"]
+            return [f"{cases[int(match[1])][0]}: {line}"]
         if not line.startswith("Runtime sample "):
             continue
         match = re.fullmatch(r"Runtime sample i=(\d+) step=(\d+) data=(\[.*?\]) grid=(\[.*?\])", line)

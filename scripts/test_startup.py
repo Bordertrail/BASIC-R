@@ -13,6 +13,15 @@ import runtime_profiles
 
 
 class RuntimeFrames(unittest.TestCase):
+    def test_interrupted_profile_retains_focus_and_surface_details(self):
+        cases = [("control", None), ("nofocus", None)]
+        blocked = "Runtime blocked i=1 step=1 key_target=false marker=true"
+        self.assertEqual(runtime_profiles.validate(Path("."), cases, blocked),
+                         [f"nofocus: {blocked}"])
+        for bad in (blocked.replace("i=1", "i=19"), blocked + " incomplete", "Runtime blocked other"):
+            self.assertEqual(runtime_profiles.validate(Path("."), cases, bad),
+                             ["invalid runtime timeout record"])
+
     def test_incomplete_and_duplicate_profiles_are_reported_as_failures(self):
         cases = [("nofocus", None)]
         frames = [f"Runtime sample i=0 step={step} data={[0]*12} grid={[0]*4}\n"
