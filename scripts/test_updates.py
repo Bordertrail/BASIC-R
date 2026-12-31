@@ -1,16 +1,17 @@
 """Exercise the bundled Sparkle updater in an isolated, non-interactive test host."""
 import base64
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import plistlib
 import subprocess
 import tempfile
-import uuid
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 
 from bundle import update_settings
+from update_fixture import temporary_host
 
 
 class Appcast(BaseHTTPRequestHandler):
@@ -52,7 +53,7 @@ root = Path(__file__).resolve().parents[1]
 app = Path(os.environ.get("WB_BUNDLE", root/"dist/release/BASIC-R.app"))
 framework = app/"Contents/Frameworks/Sparkle.framework"
 subprocess.run(["codesign", "--verify", "--deep", "--strict", framework], check=True)
-with tempfile.TemporaryDirectory(prefix="update-host-") as tmp:
+with tempfile.TemporaryDirectory(prefix="update-host-") as tmp, ExitStack() as hosts:
     base = Path(tmp)
     binary = base/"driver"
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
@@ -74,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix="update-host-") as tmp:
             settings.pop("WB_UPDATE_TIP_FEED")
         if case == "absent":
             settings.clear()
-        info = dict(CFBundleIdentifier="dev.rustworkbench.test.updates."+uuid.uuid4().hex,
+        info = dict(CFBundleIdentifier=hosts.enter_context(temporary_host()),
                     CFBundleName="UpdateTest", CFBundleExecutable=exe.name,
                     CFBundleVersion="1", CFBundleShortVersionString="1", CFBundlePackageType="APPL",
                     LSBackgroundOnly=True, **update_settings(settings))

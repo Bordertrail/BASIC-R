@@ -7,9 +7,9 @@ import subprocess
 import tempfile
 import threading
 import time
-import uuid
 
 from bundle import update_settings
+from update_fixture import temporary_host
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = Path(os.environ.get("WB_BUNDLE", ROOT / "dist/release/BASIC-R.app"))
@@ -58,8 +58,7 @@ def package(folder, binary, settings, version):
     return app
 
 
-def check(folder, server):
-    identifier = "dev.rustworkbench.qa." + uuid.uuid4().hex
+def check(folder, server, identifier):
     (folder / "owner").write_text(identifier)
     exe = folder / "driver"
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
@@ -137,4 +136,5 @@ print(try key.signature(for: bytes).base64EncodedString())
 if __name__ == "__main__":
     subprocess.run(["codesign", "--verify", "--deep", "--strict", FRAMEWORK], check=True)
     with tempfile.TemporaryDirectory(prefix="wb-upgrade-") as temp, HTTPServer(("127.0.0.1", 0), LocalUpdate) as http:
-        check(Path(temp), http)
+        with temporary_host(install=True) as identifier:
+            check(Path(temp), http, identifier)

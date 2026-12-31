@@ -14,6 +14,7 @@ import check_git_navigation
 import cleanup
 import install_local
 import scratch
+import update_fixture
 from bundle import NAME
 from window_session import capture_group, window_session
 
@@ -59,6 +60,43 @@ class Retention(unittest.TestCase):
         self.dist = self.root / "dist"
         self.apps = self.root / "Applications"
         self.apps.mkdir()
+
+    def test_update_host_reclaims_only_its_empty_files_even_on_failure(self):
+        library = self.root / "Library"
+        preferences = library / "Preferences"
+        preferences.mkdir(parents=True)
+        real = preferences / "dev.rustworkbench.app.plist"
+        real.write_bytes(b"unchanged")
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(update_fixture.subprocess, "run") as defaults, self.assertRaises(InterruptedError):
+            with update_fixture.temporary_host(install=True) as host:
+                prefs = preferences / (host + ".plist")
+                prefs.write_bytes(plistlib.dumps({}, fmt=plistlib.FMT_BINARY))
+                cache = library / "Caches" / host
+                (cache / "org.sparkle-project.Sparkle/Installation").mkdir(parents=True)
+                raise InterruptedError()
+        self.assertEqual(defaults.call_args.args[0], ["/usr/bin/defaults", "delete", host])
+        self.assertFalse(prefs.exists())
+        self.assertFalse(cache.exists())
+        self.assertEqual(real.read_bytes(), b"unchanged")
+
+    def test_update_host_refuses_existing_and_redirected_paths(self):
+        preferences = self.root / "Library/Preferences"
+        preferences.mkdir(parents=True)
+        saved = self.root / "untouched"
+        saved.write_text("keep")
+        with patch.object(Path, "home", return_value=self.root), \
+                patch.object(update_fixture.subprocess, "run") as defaults, \
+                patch.object(update_fixture.uuid, "uuid4") as random:
+            random.return_value.hex = "0" * 32
+            with update_fixture.temporary_host() as host:
+                link = preferences / (host + ".plist")
+                link.symlink_to(saved)
+            with self.assertRaises(FileExistsError), update_fixture.temporary_host():
+                self.fail("must not reuse a test domain")
+            defaults.assert_not_called()
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(saved.read_text(), "keep")
 
     def publish(self, version, number=None, verify=digest):
         with tempfile.TemporaryDirectory(dir=self.root) as folder:
