@@ -13,6 +13,36 @@ import runtime_profiles
 
 
 class RuntimeFrames(unittest.TestCase):
+    def check_reply(self, name, data):
+        output = "".join(f"Runtime sample i=0 step={step} data={[0]*12} grid={[0]*4}\n"
+                         for step in range(1, 5)) + "Runtime profiles complete count=1\n"
+        with TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            project = Path(directory)
+            folder = project / ".runtime"
+            folder.mkdir()
+            if data is not None:
+                (folder / "0.out").write_bytes(data)
+            return runtime_profiles.validate(project, [(name, None)], output)
+
+    def test_title_and_color_reports_can_arrive_in_either_order(self):
+        rgb = b"\x1b]10;rgb:eeee/eeee/eeee\x07"
+        for name, title in [("title-report", b"\x1b]lCaseTitle\x1b\\"),
+                            ("title", b"\x1b]lFixedTitle\x1b\\")]:
+            for reply in [rgb + title, title + rgb]:
+                with self.subTest(name=name, reply=reply):
+                    self.assertEqual(self.check_reply(name, reply), [])
+
+    def test_missing_extra_incomplete_and_incorrect_reports_fail(self):
+        rgb = b"\x1b]10;rgb:eeee/eeee/eeee\x07"
+        title = b"\x1b]lFixedTitle\x1b\\"
+        for reply in [None, b"", title, rgb, title + rgb + rgb, rgb + title + title,
+                      title[:-1] + rgb, title + rgb[:-1], rgb + b"\x1b]lCaseTitle\x1b\\",
+                      title + rgb.replace(b"eeee", b"eeee0"), title + b" " + rgb]:
+            with self.subTest(reply=reply):
+                self.assertEqual(self.check_reply("title", reply), ["title"])
+        self.assertEqual(self.check_reply("title-report", title + rgb), ["title-report"])
+        self.assertEqual(self.check_reply("enquiry-response", rgb + b"ready"), ["enquiry-response"])
+
     def test_interrupted_profile_retains_focus_and_surface_details(self):
         cases = [("control", None), ("nofocus", None)]
         blocked = "Runtime blocked i=1 step=1 key_target=false marker=true"

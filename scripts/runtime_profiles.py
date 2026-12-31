@@ -261,8 +261,8 @@ def validate(project,cases,output):
     if completions != [f"Runtime profiles complete count={len(cases)}"]:
         return ["missing or duplicate runtime completion"]
     rgb=b"\x1b]10;rgb:eeee/eeee/eeee\x07"
+    titles={"title-report": b"\x1b]lCaseTitle\x1b\\", "title": b"\x1b]lFixedTitle\x1b\\"}
     responses={
-        "title-report":rgb+b"\x1b]lCaseTitle\x1b\\","title":rgb+b"\x1b]lFixedTitle\x1b\\",
         "enquiry-response":b"ready"+rgb,"osc-color-report-format":b"\x1b]10;rgb:ee/ee/ee\x07",
         "vt-xt-checksum-report":rgb+b"\x1bP7!~FF73\x1b\\",
         "vt-xt-checksum-extension":rgb+b"\x1bP7!~008D\x1b\\",
@@ -310,6 +310,11 @@ def validate(project,cases,output):
                 result &= f"QA blur radius={name[4:]} status=0" in section
         if name in responses:
             result &= reply==responses[name]
+        if name in titles:
+            # CSI 21 t is answered via the surface, OSC 10 directly by the
+            # stream handler. Require both complete replies exactly once.
+            title = titles[name]
+            result &= reply in (rgb + title, title + rgb)
         if name=="base" and cases[1][0]=="title-report":
             result &= reply==rgb
         if name in clip:
