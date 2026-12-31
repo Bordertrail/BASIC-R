@@ -15,7 +15,7 @@ extern void wb_events_release(void *);
 - (void)dealloc { wb_events_release(buffer); }
 @end
 
-extern void wb_project_event(void *, const char *, const char *);
+extern void wb_project_events(void *, const char *, const char *const *, size_t);
 
 static dispatch_queue_t wb_events_queue(void) {
     static dispatch_queue_t queue;
@@ -31,15 +31,18 @@ static void wb_changed(ConstFSEventStreamRef stream, void *info, size_t count,
                        void *paths, const FSEventStreamEventFlags flags[],
                        const FSEventStreamEventId ids[]) {
     WBEvents *events = (__bridge WBEvents *)info;
-    char **names = paths;
-    const char *base = events->root.fileSystemRepresentation;
+    // Let Rust filter generated paths before applying the 512-entry caps.
+    // A dropped batch must never be mistaken for a partial directory update.
+    const FSEventStreamEventFlags lost = kFSEventStreamEventFlagMustScanSubDirs |
+        kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped |
+        kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagEventIdsWrapped;
     for (size_t i = 0; i < count; i++) {
-        if (count > 512 || (flags[i] & kFSEventStreamEventFlagMustScanSubDirs)) {
-            wb_project_event(events->buffer, NULL, NULL);
-            break;
+        if (flags[i] & lost) {
+            wb_project_events(events->buffer, NULL, NULL, 0);
+            return;
         }
-        wb_project_event(events->buffer, base, names[i]);
     }
+    if (count) wb_project_events(events->buffer, events->root.fileSystemRepresentation, paths, count);
 }
 
 void *wb_events_start(const char *path, void *buffer) {
@@ -58,7 +61,7 @@ void *wb_events_start(const char *path, void *buffer) {
             if (FSEventStreamStart(stream)) {
                 events->stream = stream;
                 atomic_store(&events->status, 1);
-                wb_project_event(events->buffer, NULL, NULL);
+                wb_project_events(events->buffer, NULL, NULL, 0);
                 return;
             }
             FSEventStreamInvalidate(stream);

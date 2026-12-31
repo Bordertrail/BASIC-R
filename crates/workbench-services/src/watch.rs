@@ -82,6 +82,11 @@ pub struct Changes {
 }
 
 impl Changes {
+    /// No subsequent entry can narrow either invalidation in this batch.
+    pub fn needs_full_scan(&self) -> bool {
+        self.full && self.names.full
+    }
+
     pub fn record(&mut self, path: &Path) {
         self.names.record(path);
         if !self.full && relevant(path) {
@@ -199,17 +204,18 @@ impl Watch {
     }
 
     pub fn changed(&self) -> io::Result<bool> {
-        let mut output = std::mem::MaybeUninit::uninit();
-        // Use the same event ABI for registration and reads. An immediate
-        // drain avoids arming a timeout on each idle UI poll.
-        // SAFETY: there are no changes and space for one returned event.
+        const BATCH: usize = 64;
+        let mut output = std::mem::MaybeUninit::<[libc::kevent64_s; BATCH]>::uninit();
+        // Any event already invalidates this watch. Drain a bounded burst
+        // together to avoid repeating the same refresh on subsequent UI ticks.
+        // SAFETY: no changes, room for BATCH events, never read unfilled slots.
         let result = unsafe {
             libc::kevent64(
                 self.queue.as_raw_fd(),
                 std::ptr::null(),
                 0,
-                output.as_mut_ptr(),
-                1,
+                output.as_mut_ptr().cast(),
+                BATCH as i32,
                 libc::KEVENT_FLAG_IMMEDIATE,
                 std::ptr::null(),
             )
@@ -279,6 +285,24 @@ mod tests {
             assert!(!watch.changed()?);
         }
         std::fs::remove_file(path)?;
+        assert!(watch.changed()?);
+        Ok(())
+    }
+
+    #[test]
+    fn multiple_watched_paths_only_invalidate_once_per_burst() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let mut watch = Watch::new()?;
+        for index in 0..32 {
+            let path = root.join(index.to_string());
+            std::fs::write(&path, "first")?;
+            watch.add(&path)?;
+            std::fs::write(&path, "second")?;
+        }
+        assert!(watch.changed()?);
+        assert!(!watch.changed()?);
+        std::fs::write(root.join("0"), "third")?;
         assert!(watch.changed()?);
         Ok(())
     }
