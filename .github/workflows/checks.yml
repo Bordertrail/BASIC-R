@@ -7,7 +7,9 @@ permissions:
   contents: read
 jobs:
   core:
-    runs-on: macos-15
+    # Only the architecture-independent crates and packaging tests run here.
+    # The desktop bundle and the Ghostty bridge are built on Apple Silicon.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
