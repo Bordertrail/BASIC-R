@@ -1,6 +1,5 @@
 """Run an unmodified BASIC-R release in a disposable profile on a Mac desktop."""
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,7 @@ import tempfile
 import time
 
 from install_local import verify, binary_path
+from window_session import window_session
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -189,8 +189,6 @@ def main():
         parser.error("--soak requires a duration from 5 to 86400 seconds")
     app = args.app.absolute()
     digest = verify(app)
-    target = ROOT / "target"
-    target.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="BASIC-R Release ") as tmp:
         base = Path(tmp).resolve()
         driver = base / "release-launch"
@@ -201,8 +199,7 @@ def main():
         document = project / "文档.md"
         contents = "# 安装验证\n中文与 Emoji 🎉\n"
         document.write_text(contents)
-        with (target / ".window-tests.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with window_session(binary_path(app)):
             for kind in ("ordinary", "project", "reopen"):
                 if verify(app) != digest:
                     raise RuntimeError("Release changed during test")

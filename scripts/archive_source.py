@@ -47,7 +47,8 @@ def archive(root, destination):
     destination.mkdir(exist_ok=True, parents=True)
     build = version.resolve(root)
     files = [(path.relative_to(root).as_posix(), path) for path in inputs(root)]
-    with tempfile.TemporaryDirectory(dir=destination) as directory:
+    with tempfile.TemporaryDirectory(prefix=".basic-r-source-", dir=destination) as directory, \
+            scratch.active(root, Path(directory).resolve()):
         snapshot = Path(directory) / version.ARCHIVE_INFO
         snapshot.write_text(json.dumps(dict(build=json.loads(build.snapshot()), tree=fingerprint(root)),
                                        sort_keys=True) + "\n")

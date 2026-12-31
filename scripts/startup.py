@@ -1,11 +1,11 @@
 """Measure an instrumented release build in a disposable project."""
 import argparse
-import fcntl
 from bisect import bisect_right
 from collections import Counter
 import math
 import os
 from pathlib import Path
+from window_session import window_session
 import re
 import statistics
 import subprocess
@@ -356,10 +356,7 @@ def main():
     if b"WBStartup " not in exe.read_bytes():
         parser.error("Build with scripts/package.sh --metrics first")
     samples = []
-    lockdir = Path(__file__).resolve().parents[1] / "target"
-    lockdir.mkdir(exist_ok=True)
-    with (lockdir / ".window-tests.lock").open("a") as lock, tempfile.TemporaryDirectory(prefix="startup 中文 ") as directory:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with window_session(exe), tempfile.TemporaryDirectory(prefix="startup 中文 ") as directory:
         root = Path(directory).resolve() / "project"
         for d in range(100):
             folder = root / f"dir{d:03}"

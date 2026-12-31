@@ -133,5 +133,8 @@ codesign --verify --deep --strict "$unpacked"
 printf '%s\n' '前😀' 'SearchFixture' >"$stage/fixture.txt"
 test "$(env -i "$unpacked/Contents/MacOS/basic-r-rg" --no-config -n '^SearchFixture$' "$stage/fixture.txt")" = '2:SearchFixture'
 python3 -B scripts/compare_bundles.py "$app" "$unpacked"
+# Execute the actual packaged binary and its shell alias in throwaway homes.
+# A signed but unlaunchable build must never displace a working rollback.
+WB_BUNDLE="$unpacked" python3 -B scripts/test_cli.py
 python3 -B scripts/cleanup.py --publish "$stage"
 printf 'Verified local package, ad hoc application signature, no notarization.\n'

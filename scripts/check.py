@@ -1,8 +1,8 @@
 """Run the packaged macOS app, requiring explicit success markers and clean exit."""
 import argparse
+import atexit
 import contextlib
 import uuid
-import fcntl
 import hashlib
 import json
 import threading
@@ -16,6 +16,7 @@ import re
 import subprocess
 import tempfile
 import time
+from window_session import window_session
 
 app = Path(os.environ.get("WB_BUNDLE", "dist/BASIC-R.app")).resolve()
 exe = app / "Contents/MacOS/BASIC-R"
@@ -889,10 +890,7 @@ for name in ("cli-question","viewer","path-tree","position","files-routing","spl
 args=parser.parse_args()
 # Only one native test session per checkout may own keyboard focus.
 # The kernel releases the lock on any exit, including an interrupted suite.
-lockdir = Path(__file__).resolve().parents[1] / "target"
-lockdir.mkdir(exist_ok=True)
-window_session = (lockdir / ".window-tests.lock").open("a")
-fcntl.flock(window_session, fcntl.LOCK_EX)
+atexit.register(window_session(exe).close)
 if screenshots := os.environ.get("WB_SCREENSHOTS"):
     destination = Path(screenshots)
     destination.mkdir(parents=True, exist_ok=True)

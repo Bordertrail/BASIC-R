@@ -1,7 +1,6 @@
 """Verify the nine workspace footprint scenarios using only a debug bundle."""
 import os
 import argparse
-import fcntl
 import resource
 import statistics
 import time
@@ -9,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from window_session import window_session
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cycles", type=int, default=1, help="repeat all nine stages in the same GUI process (1–50)")
@@ -22,10 +22,7 @@ expected = [
     ("markdown", 1), ("after-close", 0), ("restore-two", 2),
     ("activate-second", 2), ("switch-back", 2), ("after-closing-multiple", 0),
 ]
-lockdir = Path(__file__).resolve().parents[1] / "target"
-lockdir.mkdir(exist_ok=True)
-with (lockdir / ".window-tests.lock").open("a") as lock, tempfile.TemporaryDirectory(prefix="Workbench benchmark ") as directory:
-    fcntl.flock(lock, fcntl.LOCK_EX)
+with window_session(exe), tempfile.TemporaryDirectory(prefix="Workbench benchmark ") as directory:
     home = Path(directory).resolve() / "profile"
     home.mkdir()
     env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", SHELL="/bin/zsh", LANG="en_US.UTF-8",

@@ -14,6 +14,7 @@ import cleanup
 import install_local
 import scratch
 from bundle import NAME
+from window_session import window_session
 
 
 def digest(app):
@@ -159,7 +160,7 @@ class Retention(unittest.TestCase):
         for path in ("target/installer.ABc678", "target/checks-ABC123", "target/from-archive-xy1234_a",
                      "target/engine-qa-11223344", ".cache/engine.A1B2C3", "dist/.basic-r-build-abc123_x",
                      "dist/release/.basic-r-build-abcdef12", "target/metrics/.basic-r-build-abcdef12",
-                     "target/engineQA/.basic-r-build-abcdef12"):
+                     "target/engineQA/.basic-r-build-abcdef12", "dist/sources/.basic-r-source-xy1234_a"):
             with self.subTest(path=path):
                 folder = self.root / path
                 folder.mkdir(parents=True, mode=0o700)
@@ -281,6 +282,25 @@ class Retention(unittest.TestCase):
         cleanup.prune_intermediates(self.root, True)
         self.assertFalse(any(p.exists() for p in builds) or archived.exists())
         self.assertTrue(custom.exists() and note.exists() and (release / cleanup.SOURCE).exists())
+
+    def test_rebuilding_keeps_running_and_modified_development_copies(self):
+        app = self.development_app(self.dist / NAME)
+        marker = app.parent / cleanup.TRANSIENT
+        digest = marker.read_bytes()
+        binary = app / "Contents/MacOS/BASIC-R"
+        # An open handle also protects the gaps between test launches.
+        with window_session(binary, self.root):
+            cleanup.prune_intermediates(self.root, True)
+            self.assertTrue(binary.exists())
+            with self.assertRaisesRegex(RuntimeError, "in use"):
+                self.development_app(app)
+        self.assertEqual(marker.read_bytes(), digest)
+        self.assertEqual(self.development_app(app), app)
+        (app / "note").write_text("preserve")
+        with self.assertRaisesRegex(ValueError, "modified"):
+            self.development_app(app)
+        self.assertEqual((app / "note").read_text(), "preserve")
+        self.assertEqual(marker.read_bytes(), digest)
 
     def test_never_clean_untracked_running_or_changed_bundles(self):
         apps = [self.development_app(p) for p in cleanup.development_outputs(self.root)]

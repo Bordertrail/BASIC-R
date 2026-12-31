@@ -4,7 +4,6 @@ Only synthetic histories are provisioned. No PTY receives any input. Sample
 the application, excluding CLI processes, and verify exact IDs and tab notes.
 """
 import argparse
-import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -18,6 +17,7 @@ import time
 
 from check_release import ROOT, binary_path, check_exited, check_window_log, verify
 from cli_history import named_sessions
+from window_session import window_session
 
 
 class Reject(BaseHTTPRequestHandler):
@@ -136,9 +136,7 @@ def main():
         parser.error("duration must be 20–86400 seconds")
     app = args.app.absolute()
     digest = verify(app)
-    (ROOT / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="BASIC-R Codex ") as tmp, (ROOT / "target/.window-tests.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with window_session(binary_path(app)), tempfile.TemporaryDirectory(prefix="BASIC-R Codex ") as tmp:
         base = Path(tmp).resolve()
         driver = base / "release-launch"
         subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",

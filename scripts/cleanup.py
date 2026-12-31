@@ -218,8 +218,14 @@ def publish_bundle(root, raw, built):
         return publish(raw, built)
     marker = app.parent / TRANSIENT
     with locked(root / "dist"):
-        if marker.is_symlink() or (marker.exists() and not registered_digest(marker)):
+        previous = registered_digest(marker)
+        if marker.is_symlink() or (marker.exists() and not previous):
             raise ValueError(f"Unrecognized build marker: {marker}")
+        if app.exists():
+            if in_use(app):
+                raise RuntimeError(f"Build still in use: {app}")
+            if previous and previous != bundle_digest(app):
+                raise ValueError(f"Preserving locally modified build: {app}")
         result = publish(raw, built)
         # Missing or mismatched markers always prevent automated removal.
         with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
