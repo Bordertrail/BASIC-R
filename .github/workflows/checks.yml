@@ -23,6 +23,25 @@ jobs:
             python3 -B "scripts/test_$suite.py"
           done
       - name: Test workspace and services without a desktop session
+        shell: bash
         run: |
-          cargo test --locked -p workbench-core -p workbench-services
+          set -euo pipefail
+          # Service tests run the real search engine. Stage the same release
+          # for this runner only and restore the shipped arm64 copy on exit.
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            rg_name=ripgrep-15.2.0-x86_64-apple-darwin
+            tmp=$(mktemp -d "$RUNNER_TEMP/ripgrep.XXXXXX")
+            curl --fail --location --retry 3 --max-time 90 -sS \
+              "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$rg_name.tar.gz" -o "$tmp/rg.tar.gz"
+            echo "af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1  $tmp/rg.tar.gz" | shasum -a 256 -c -
+            tar -xzf "$tmp/rg.tar.gz" -C "$tmp" "$rg_name/rg"
+            mv vendor/ripgrep/rg "$tmp/rg-arm64"
+            trap 'mv -f "$tmp/rg-arm64" vendor/ripgrep/rg' EXIT
+            install -m 755 "$tmp/$rg_name/rg" vendor/ripgrep/rg
+          fi
+          vendor/ripgrep/rg --version
+          if ! cargo test --locked -p workbench-core -p workbench-services 2>&1 | tee "$RUNNER_TEMP/rust-tests.log"; then
+            awk '/^test [[:alnum:]_:]+ \.\.\. FAILED$/ {print "::error title=Rust test failed::" $2}' "$RUNNER_TEMP/rust-tests.log"
+            exit 1
+          fi
           cargo clippy --locked -p workbench-core -p workbench-services --all-targets -- -D warnings
