@@ -101,6 +101,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "stage":
         print(stage(sys.argv[2]))
     elif len(sys.argv) == 4 and sys.argv[1] == "publish":
-        print(publish(sys.argv[2], Path(sys.argv[3])))
+        from cleanup import ROOT, publish_bundle
+        print(publish_bundle(ROOT, sys.argv[2], Path(sys.argv[3])))
     else:
         raise SystemExit("Expected stage DESTINATION or publish DESTINATION STAGED")

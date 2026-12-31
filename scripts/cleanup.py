@@ -7,6 +7,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -14,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from bundle import NAME
 from version import FIRST, NOTES, PREFIX
@@ -22,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STAMP = ".basic-r-complete"
 PKG = "BASIC-R.pkg"
 SOURCE = "BASIC-R-source.tar.gz"
+TRANSIENT = ".basic-r-transient"
 
 
 def sha(path):
@@ -103,6 +106,9 @@ def prune_apps(base, release, verify, apply, current=None, retained=None):
         if digest != current and digest not in kept and len(kept) < 2:
             kept[digest] = app
             continue
+        if in_use(app):
+            print("Preserving running application", app, file=sys.stderr)
+            continue
         print("Expire", app, "+ package" if release else "(rollback)")
         if apply:
             # Preserve e.g. hand-written notes and benchmark.json.
@@ -175,7 +181,7 @@ def prune_runs(target, apply, keep=0):
             shutil.rmtree(run)
 
 
-def prune_sources(base, apply):
+def prune_sources(base, apply, keep=2):
     local(base)
     files = sorted((p for p in base.glob("BASIC-R-source-*.tar.gz")
                     if re.fullmatch(r"BASIC-R-source-[0-9a-f]{12}\.tar\.gz", p.name)
@@ -186,10 +192,88 @@ def prune_sources(base, apply):
         if path.name != f"BASIC-R-source-{sha(path)[:12]}.tar.gz":
             continue
         valid += 1
-        if valid > 2:
+        if valid > keep:
             print("Expire", path)
             if apply:
                 path.unlink()
+
+
+def development_outputs(root):
+    for folder in ("dist", "dist/release", "target/metrics", "target/engineQA"):
+        yield root / folder / NAME
+
+
+def bundle_digest(app):
+    from compare_bundles import manifest
+    tree = json.dumps(manifest(app), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(tree.encode("ascii")).hexdigest()
+
+
+def publish_bundle(root, raw, built):
+    """Record only verified scratch apps under the four default output paths."""
+    from bundle import destination, publish
+    app = destination(raw)
+    if app not in development_outputs(root):
+        return publish(raw, built)
+    marker = app.parent / TRANSIENT
+    with locked(root / "dist"):
+        if marker.is_symlink() or (marker.exists() and not registered_digest(marker)):
+            raise ValueError(f"Unrecognized build marker: {marker}")
+        result = publish(raw, built)
+        # Missing or mismatched markers always prevent automated removal.
+        with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
+            record = Path(tmp) / TRANSIENT
+            record.write_text("bundle " + bundle_digest(result) + "\n", encoding="ascii")
+            record.replace(marker)
+        return result
+
+
+def registered_digest(marker):
+    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size != 72:
+        return None
+    match = re.fullmatch(rb"bundle ([0-9a-f]{64})\n", marker.read_bytes())
+    return match[1].decode("ascii") if match else None
+
+
+def in_use(app):
+    result = subprocess.run(["/usr/sbin/lsof", "-nP", "-t", app / "Contents/MacOS/BASIC-R"],
+                            capture_output=True)
+    return result.returncode != 1 or bool(result.stderr)
+
+
+def prune_development(root, apply):
+    """Call under the dist lock. Never delete changed, linked or running apps."""
+    for app in development_outputs(root):
+        if not app.is_dir() or app.resolve() != app or (app.parent / STAMP).exists():
+            continue
+        marker = app.parent / TRANSIENT
+        digest = registered_digest(marker)
+        if not digest:
+            continue
+        try:
+            if digest != bundle_digest(app) or in_use(app):
+                continue
+        except (OSError, ValueError) as error:
+            print(f"Preserving unverified build {app}: {error}", file=sys.stderr)
+            continue
+        print("Expire", app)
+        if apply:
+            shutil.rmtree(app)
+            marker.unlink()
+            if app.parent != root / "dist" and not any(app.parent.iterdir()):
+                app.parent.rmdir()
+
+
+def prune_intermediates(root, apply):
+    dist = root / "dist"
+    with locked(dist):
+        prune_development(root, apply)
+    # Release sources are already stored alongside their matching app.
+    if (dist / "sources").exists():
+        with locked(dist / "sources"):
+            prune_sources(dist / "sources", apply, keep=0)
+    with locked(root / "target"):
+        prune_runs(root / "target", apply)
 
 
 def main():
@@ -218,8 +302,7 @@ def main():
         print(dest / NOTES)
         print(sha(dest / PKG), dest / PKG)
         print(sha(dest / SOURCE), dest / SOURCE)
-        with locked(target):
-            prune_runs(target, True)
+        prune_intermediates(ROOT, True)
         return
     if args.finish_run:
         run = args.finish_run.absolute()
@@ -234,11 +317,7 @@ def main():
         print("Preview only. Use --apply to expire managed outputs.")
     with locked(dist):
         retain_versions(dist, verify, args.apply)
-    if (dist / "sources").exists():
-        with locked(dist / "sources"):
-            prune_sources(dist / "sources", args.apply)
-    with locked(target):
-        prune_runs(target, args.apply)
+    prune_intermediates(ROOT, args.apply)
 
 
 if __name__ == "__main__":

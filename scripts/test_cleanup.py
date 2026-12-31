@@ -172,6 +172,52 @@ class Retention(unittest.TestCase):
         self.assertTrue(link.is_symlink())
         self.assertEqual(sum(p.is_file() for p in self.dist.iterdir()), 2)
 
+    def test_running_old_release_deferred_until_next_cleanup(self):
+        first = self.publish("a")
+        second = self.publish("b")
+        with patch.object(cleanup, "in_use", return_value=True):
+            third = self.publish("c")
+        self.assertTrue(first.exists())
+        cleanup.retain_versions(self.dist, digest, True)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists() and third.exists())
+
+    def development_app(self, path):
+        stage = bundle.stage(path)
+        build(stage.parent, "test")
+        (stage / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
+            CFBundleIdentifier=bundle.IDENTIFIER, CFBundleExecutable="BASIC-R")))
+        return cleanup.publish_bundle(self.root, path, stage)
+
+    def test_cleanup_standalone_archives_and_registered_development_builds(self):
+        builds = [self.development_app(p) for p in cleanup.development_outputs(self.root)]
+        release = self.publish("a")
+        custom = self.development_app(self.root / "custom" / NAME)
+        sources = self.dist / "sources"
+        sources.mkdir()
+        temp = sources / "tmp"
+        temp.write_text("generated")
+        archived = temp.rename(sources / f"BASIC-R-source-{cleanup.sha(temp)[:12]}.tar.gz")
+        note = sources / "BASIC-R-source-123456789abc.tar.gz"
+        note.write_text("changed")
+        cleanup.prune_intermediates(self.root, False)
+        self.assertTrue(all(p.exists() for p in builds) and archived.exists())
+        cleanup.prune_intermediates(self.root, True)
+        self.assertFalse(any(p.exists() for p in builds) or archived.exists())
+        self.assertTrue(custom.exists() and note.exists() and (release / cleanup.SOURCE).exists())
+
+    def test_never_clean_untracked_running_or_changed_bundles(self):
+        apps = [self.development_app(p) for p in cleanup.development_outputs(self.root)]
+        (apps[0] / "notes").write_text("private addition")
+        (apps[1].parent / cleanup.TRANSIENT).unlink()
+        (apps[2] / "Contents/MacOS/BASIC-R").unlink()
+        with patch.object(cleanup, "in_use", return_value=True):
+            cleanup.prune_intermediates(self.root, True)
+        self.assertTrue(all(p.exists() for p in apps))
+        cleanup.prune_intermediates(self.root, True)
+        self.assertTrue(all(p.exists() for p in apps[:3]))
+        self.assertFalse(apps[3].exists())
+
 
 if __name__ == "__main__":
     unittest.main()
