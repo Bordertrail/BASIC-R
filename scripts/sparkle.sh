@@ -8,25 +8,22 @@ zip="$scratch/Sparkle-2.9.6.zip"
 sum=8d5fb41d960b43f4a68aa14126bf62b098544ec8d191cdcc73eb14e63a8e7606
 cache="$HOME/Library/Caches/org.swift.swiftpm/artifacts/https___github_com_sparkle_project_Sparkle_releases_download_2_9_6_Sparkle_for_Swift_Package_Manager_zip"
 mkdir -p "$scratch" "$app/Contents/Frameworks"
-tmp=""
-stage=""
-cleanup_unpack() {
-    if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi
-    if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi
-}
-trap cleanup_unpack EXIT
+stage=$(mktemp -d "$scratch/sparkle.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+exec 6>"$stage/.basic-r-work"
+python3 -B scripts/scratch.py "$stage" 6
 if [[ ! -f "$zip" ]]; then
-    tmp=$(mktemp "$scratch/sparkle.XXXXXX")
+    tmp="$stage/download.zip"
     if [[ -f "$cache" ]]; then
         cp "$cache" "$tmp"
     else
         curl -fL --retry 3 https://github.com/sparkle-project/Sparkle/releases/download/2.9.6/Sparkle-for-Swift-Package-Manager.zip -o "$tmp"
     fi
     echo "$sum  $tmp" | shasum -a 256 -c -
+    chmod 600 "$tmp"
     mv "$tmp" "$zip"
 fi
 echo "$sum  $zip" | shasum -a 256 -c -
-stage=$(mktemp -d "$scratch/unpack.XXXXXX")
 unzip -qo "$zip" 'Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework/*' LICENSE -d "$stage"
 framework="$app/Contents/Frameworks/Sparkle.framework"
 ditto "$stage/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$framework"

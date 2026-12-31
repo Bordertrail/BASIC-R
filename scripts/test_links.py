@@ -7,34 +7,48 @@ import tempfile
 import time
 import uuid
 
+import scratch
+
 root = Path(__file__).resolve().parents[1]
 token = uuid.uuid4().hex
 scheme = "wblinktest" + token
 (root / "target").mkdir(exist_ok=True)
-with tempfile.TemporaryDirectory(prefix="wb-links-", dir=root / "target") as d:
+with tempfile.TemporaryDirectory(prefix="wb-links-", dir=root / "target") as d, \
+        scratch.active(root, Path(d)) as lease:
     base = Path(d)
     sender = base / "sender"
     app = base / "WBReceiver.app"
     contents = app / "Contents"
     (contents / "MacOS").mkdir(parents=True)
     subprocess.run(["xcrun", "clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
-                    root / "scripts/test_links.m", "-o", sender], check=True)
+                    root / "scripts/test_links.m", "-o", sender], check=True, pass_fds=(lease,))
     shutil.copy2(sender, contents / "MacOS/WBReceiver")
     info = dict(CFBundleIdentifier="dev.rustworkbench.test.links." + token,
                 CFBundleName="WBReceiver", CFBundleExecutable="WBReceiver", CFBundlePackageType="APPL",
                 CFBundleVersion="1", LSUIElement=True, CFBundleURLTypes=[
                     dict(CFBundleURLName=scheme, CFBundleURLSchemes=[scheme], CFBundleTypeRole="Viewer")])
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-    subprocess.run(["codesign", "-s", "-", app], check=True)
-    subprocess.run(["open", "-n", "-g", "-j", app], check=True, timeout=10)
-    for _ in range(80):
-        if (base / "ready").exists():
-            break
-        time.sleep(.05)
-    else:
-        raise SystemExit("Temporary receiver was not ready")
-    env = dict(HOME=d, CFFIXED_USER_HOME=d, PATH="/usr/bin:/bin")
-    subprocess.run([sender, scheme], cwd=base, env=env, check=True, timeout=15)
+    subprocess.run(["codesign", "-s", "-", app], check=True, pass_fds=(lease,))
+    # Keep the lease until the private receiver quits. Launch Services starts
+    # it outside our process tree, so have open wait for that exact instance.
+    with subprocess.Popen(["open", "-n", "-g", "-j", "-W", app], pass_fds=(lease,)) as receiver:
+        try:
+            for _ in range(80):
+                if (base / "ready").exists():
+                    break
+                time.sleep(.05)
+            else:
+                raise SystemExit("Temporary receiver was not ready")
+            env = dict(HOME=d, CFFIXED_USER_HOME=d, PATH="/usr/bin:/bin")
+            subprocess.run([sender, scheme], cwd=base, env=env, check=True, timeout=15, pass_fds=(lease,))
+        finally:
+            try:
+                receiver.wait(timeout=30)  # The receiver itself exits after 25 s.
+            except subprocess.TimeoutExpired:
+                receiver.kill()
+                raise
+        if receiver.returncode:
+            raise subprocess.CalledProcessError(receiver.returncode, receiver.args)
     receipt = base / "delivered"
     for _ in range(80):
         if receipt.exists():

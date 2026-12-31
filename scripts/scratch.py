@@ -18,8 +18,8 @@ MARK = ".basic-r-work"
 BUILDS = r"\.basic-r-build-[a-z0-9_]{8}"
 PARENTS = {
     "target": (r"(?:(?:checks-|installer\.|tile-host\.|pasteboard\.)[a-zA-Z0-9]{6}"
-               r"|(?:engine-qa-|from-archive-|git-navigation-)[a-z0-9_]{8})"),
-    ".cache": r"engine\.[a-zA-Z0-9]{6}",
+               r"|(?:engine-qa-|from-archive-|git-navigation-|wb-links-)[a-z0-9_]{8})"),
+    ".cache": r"(?:engine|sparkle)\.[a-zA-Z0-9]{6}",
     "dist/sources": r"\.basic-r-source-[a-z0-9_]{8}",
     "dist/rollback": r"build-[a-z0-9_]{8}",
     **{directory: BUILDS for directory in ("dist", "dist/release", "target/metrics", "target/engineQA")},

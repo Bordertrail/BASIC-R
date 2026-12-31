@@ -256,7 +256,8 @@ class Retention(unittest.TestCase):
     def test_abandoned_stages_only_after_last_holder_exits(self):
         for path in ("target/installer.ABc678", "target/checks-ABC123", "target/from-archive-xy1234_a",
                      "target/git-navigation-abcd1234", "target/tile-host.HiJ123", "target/pasteboard.123456",
-                     "target/engine-qa-11223344", ".cache/engine.A1B2C3", "dist/.basic-r-build-abc123_x",
+                     "target/engine-qa-11223344", "target/wb-links-1234abcd", ".cache/sparkle.Ab12cD",
+                     ".cache/engine.A1B2C3", "dist/.basic-r-build-abc123_x",
                      "dist/release/.basic-r-build-abcdef12", "target/metrics/.basic-r-build-abcdef12",
                      "target/engineQA/.basic-r-build-abcdef12", "dist/sources/.basic-r-source-xy1234_a",
                      "dist/rollback/build-abcdefgh"):
