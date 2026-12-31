@@ -82,6 +82,7 @@ for marker in (b"WB_NOTICE_SETTINGS_TEST", b"Notice badge_policy=", b"Intents pe
                b"WB_CYCLE_TABS", b"WBFrames n=", b"WBMounted tab=", b"WBStorage hidden=", b"wb_frame_bytes",
                b"IME terminal unavailable", b"IME outside range=", b"IME paging stopped", b"Draft fast_save=",
                b"Draft moved=", b"WB_DRAFT_RESTORE", b"Diff picker key=", b"History reset picker=",
+               b"Split before tab same_pid=", b"Split after search project=", b"Split origin viewport=",
                b"IME focus lost step=", b"IME input source changed step=",
                b"Monitor old_filename_index_released=",
                b"WB-PWD-DONE", b"Ordinary waiting for physical pwd",

@@ -913,8 +913,23 @@ bool wb_probe(void *ptr, const char *positive,const char *negative, bool send) {
         fprintf(stderr,"Composition local_replay=true groups=50 controls=true pty=true\n");
         v.testReplay=nil;
     }
-    return screen && (!*positive || [screen containsString:[NSString stringWithUTF8String:positive]]) &&
-        ![screen containsString:[NSString stringWithUTF8String:negative]];
+    NSString *expected=[NSString stringWithUTF8String:positive];
+    NSString *other=[NSString stringWithUTF8String:negative];
+    bool matched=screen && (!*positive || [screen containsString:expected]) && ![screen containsString:other];
+    if(!matched && getenv("WB_SPLIT_TEST") && [expected isEqual:@"LEFT"]){
+        // Distinguish a marker that scrolled out of view from losing the
+        // surface or switching to another PTY. Never log terminal contents.
+        rect.top_left.tag=GHOSTTY_POINT_SCREEN;
+        rect.bottom_right.tag=GHOSTTY_POINT_SCREEN;
+        ghostty_text_s all={0};
+        if(ghostty_surface_read_text(v.surface,rect,&all)){
+            NSString *buffer=[[NSString alloc] initWithBytes:all.text length:all.text_len encoding:NSUTF8StringEncoding];
+            ghostty_surface_free_text(v.surface,&all);
+            fprintf(stderr,"Split origin viewport=%d buffer=%d foreign=%d\n",
+                [screen containsString:expected],[buffer containsString:expected],[buffer containsString:other]);
+        }
+    }
+    return matched;
 }
 
 bool wb_fixture_attached(void *ptr){

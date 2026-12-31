@@ -664,7 +664,13 @@ impl Workbench {
 
 impl Workbench {
     #[cfg(debug_assertions)]
-    pub(super) fn split_check(&mut self, n: u32, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn split_check(
+        &mut self,
+        n: u32,
+        origin_pid: &mut u64,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         macro_rules! fire {
             ($a:expr) => {{
                 w.dispatch_action(Box::new($a), cx);
@@ -746,7 +752,9 @@ impl Workbench {
                 isolated && d.active == 2 && d.fixture_modifiers(&d.panes[&0], &d.panes[&1], false)
             }
             20 => {
+                *origin_pid = d.panes[&0].fixture_pid();
                 let ok = d.panes.len() == 3
+                    && *origin_pid > 0
                     && d.panes[&0].probe(c"LEFT", c"RIGHT", false)
                     && d.panes[&1].probe(c"RIGHT", c"BELOW", false)
                     && d.panes[&2].probe(c"BELOW", c"LEFT", false);
@@ -861,7 +869,12 @@ impl Workbench {
                 ghostty_host::titles::close_prompt(w, ghostty_host::titles::ClosePrompt::TestClose);
                 true
             }
-            56 => d.primary() && !d.multiple() && d.fixture_binding(c"new_tab"),
+            56 => {
+                let same = d.fixture_pid() == *origin_pid;
+                let left = d.probe(c"LEFT", c"RIGHT", false);
+                eprintln!("Split before tab same_pid={same} left_visible={left}");
+                d.primary() && !d.multiple() && same && d.fixture_binding(c"new_tab")
+            }
             60 => {
                 self.pages.selected == Some(0)
                     && self.pages.visible_slots() == [0, 2, 1]
@@ -906,10 +919,15 @@ impl Workbench {
                 ok && self.modal.is_none()
             }
             73 => {
-                self.pages.selected.is_none()
-                    && self.pages.extra[0].multiple()
-                    && d.probe(c"LEFT", c"RIGHT", false)
-                    && fire!(menu::NewPage)
+                let project = self.pages.selected.is_none() && !self.tools.visible;
+                let split = self.pages.extra.first().is_some_and(Deck::multiple);
+                let same = d.fixture_pid() == *origin_pid;
+                let ready = d.ready();
+                let left = d.probe(c"LEFT", c"RIGHT", false);
+                eprintln!(
+                    "Split after search project={project} extra_split={split} same_pid={same} ready={ready} left_visible={left}"
+                );
+                project && split && same && ready && left && fire!(menu::NewPage)
             }
             75 => {
                 if self.pages.selected != Some(1) || self.pages.visible_slots() != [0, 3, 1, 2] {

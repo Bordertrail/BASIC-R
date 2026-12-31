@@ -887,7 +887,7 @@ impl Scenario {
             return;
         }
         if std::env::var_os("WB_SPLIT_TEST").is_some() {
-            s.split_check(self.step, w, cx);
+            s.split_check(self.step, &mut self.split_origin_pid, w, cx);
             return;
         }
         s.check_editing(self.step, w, cx);
