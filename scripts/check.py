@@ -1222,7 +1222,8 @@ if args.appearance or args.all:
     if args.appearance:
         raise SystemExit(0)
 if args.service_endpoint or args.all:
-    check("--edit-check",4,["Service endpoint cancel=true occupied_after_prompt=true retained=true ready=true lost=true stopped=true once=true"],service_splits="endpoint")
+    check("--edit-check",5,["Service endpoint cancel=true occupied_after_prompt=true retained=true ready=true lost=true stopped=true once=true",
+          "Service exit=23 residual=true restart_blocked=true released=true autostart=false"],service_splits="endpoint")
     if args.service_endpoint:
         raise SystemExit(0)
 if args.service_timeout or args.all:

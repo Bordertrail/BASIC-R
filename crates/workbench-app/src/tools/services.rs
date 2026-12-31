@@ -21,9 +21,17 @@ pub(crate) enum Control {
     Restart,
     Open,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum PortPurpose {
+    Start,
+    ReplaceShell,
+    Readiness,
+    AfterExit,
+}
+
 struct PortCheck {
     result: Receiver<Result<bool, String>>,
-    replace: bool,
+    purpose: PortPurpose,
 }
 #[derive(Default)]
 pub(super) struct Service {
@@ -60,11 +68,17 @@ impl Service {
             format!("{}:{:02}:{seconds:02}", minutes / 60, minutes % 60)
         }
     }
-    fn check(&mut self, url: String, replace: bool, cx: &Context<Workbench>) {
+    fn launch_pending(&self) -> bool {
+        self.probe
+            .as_ref()
+            .is_some_and(|p| matches!(p.purpose, PortPurpose::Start | PortPurpose::ReplaceShell))
+    }
+
+    fn check(&mut self, url: String, purpose: PortPurpose, cx: &Context<Workbench>) {
         let (tx, rx) = channel();
         self.probe = Some(PortCheck {
             result: rx,
-            replace,
+            purpose,
         });
         cx.background_executor()
             .spawn(async move {
@@ -76,7 +90,7 @@ impl Service {
             .detach();
     }
     fn busy(&self) -> bool {
-        self.replace || self.started.is_some() || self.probe.is_some()
+        self.replace || self.started.is_some() || self.launch_pending()
     }
 }
 const ROLES: [&str; 2] = ["前端", "后端"];
@@ -138,7 +152,7 @@ impl Tools {
             };
             return tr(state).into();
         }
-        tr(if s.probe.is_some() {
+        tr(if s.launch_pending() {
             "正在检查端口…"
         } else if s.occupied {
             "端口已被占用"
@@ -198,7 +212,7 @@ impl Tools {
             && !self.loading
             && !s.replace
             && s.started.is_none()
-            && s.probe.is_none()
+            && !s.launch_pending()
     }
     pub(crate) fn running_services(&self) -> usize {
         self.services
@@ -425,7 +439,7 @@ impl Workbench {
                     cx.open_url(&url)
                 }
             }
-            Shell if self.tools.tree.get(i).is_none() && s.probe.is_none() => {
+            Shell if self.tools.tree.get(i).is_none() && !s.launch_pending() => {
                 self.attach_service(i, true, w, cx)
             }
             Cancel => s.replace = false,
@@ -433,7 +447,7 @@ impl Workbench {
                 if configured
                     && !self.tools.loading
                     && s.started.is_none()
-                    && s.probe.is_none() =>
+                    && !s.launch_pending() =>
             {
                 if (action == Replace) != s.replace {
                     return;
@@ -444,7 +458,12 @@ impl Workbench {
                 s.occupied = false;
                 // The listener can change while the user considers replacing a busy shell.
                 if let Some(url) = url {
-                    s.check(url, action == Replace, cx)
+                    let purpose = if action == Replace {
+                        PortPurpose::ReplaceShell
+                    } else {
+                        PortPurpose::Start
+                    };
+                    s.check(url, purpose, cx)
                 } else if action == Replace {
                     self.attach_service(i, false, w, cx)
                 } else {
@@ -518,6 +537,10 @@ impl Workbench {
                 s.error = None;
                 if s.stopping.take().is_some_and(|v| v.1) {
                     self.service_action(i, Control::Start, w, cx)
+                } else if let Some(url) = self.tools.url(i).map(String::from) {
+                    // A child or another process may still own the port. Never
+                    // infer ownership from the listener or signal it by port.
+                    self.tools.services[i].check(url, PortPurpose::AfterExit, cx)
                 }
                 cx.notify();
                 continue;
@@ -530,7 +553,7 @@ impl Workbench {
                 }
             }) {
                 let before = (s.ready, s.occupied, s.probe_error.clone());
-                let approved = s.probe.take().is_some_and(|p| p.replace);
+                let purpose = s.probe.take().unwrap().purpose;
                 s.last_check = Some(Instant::now());
                 s.probe_error = None;
                 match result {
@@ -538,10 +561,15 @@ impl Workbench {
                         s.ready = false;
                         s.probe_error = Some(error);
                     }
-                    Ok(listening) if s.started.is_some() => s.ready = listening,
+                    Ok(listening) if purpose == PortPurpose::AfterExit => {
+                        s.occupied = listening;
+                    }
+                    Ok(listening) if purpose == PortPurpose::Readiness => {
+                        s.ready = listening && s.started.is_some();
+                    }
                     Ok(true) => s.occupied = true,
                     Ok(false) => {
-                        if approved {
+                        if purpose == PortPurpose::ReplaceShell {
                             if s.shell
                                 && !self.tools.loading
                                 && self.tools.tree.get(i).is_some_and(|p| !p.exited())
@@ -555,11 +583,27 @@ impl Workbench {
                         continue;
                     }
                 }
-                if s.started.is_none() || before != (s.ready, s.occupied, s.probe_error.clone()) {
+                if matches!(purpose, PortPurpose::Start | PortPurpose::ReplaceShell)
+                    || before != (s.ready, s.occupied, s.probe_error.clone())
+                {
                     cx.notify();
                 }
             }
-            let Some(start) = s.started else { continue };
+            let Some(start) = s.started else {
+                // Clear stale "port occupied" once a delayed listener exits.
+                // This background result cannot authorize a launch.
+                if s.stopped
+                    && s.occupied
+                    && self.tools.visible
+                    && w.is_window_active()
+                    && s.probe.is_none()
+                    && s.check_due(true, Instant::now())
+                    && let Some(url) = self.tools.url(i).map(String::from)
+                {
+                    self.tools.services[i].check(url, PortPurpose::AfterExit, cx);
+                }
+                continue;
+            };
             if s.seconds != start.elapsed().as_secs() {
                 s.seconds = start.elapsed().as_secs();
                 if self.tools.visible {
@@ -577,7 +621,7 @@ impl Workbench {
                 && s.check_due(self.tools.visible, Instant::now())
                 && let Some(url) = self.tools.url(i).map(String::from)
             {
-                self.tools.services[i].check(url, false, cx)
+                self.tools.services[i].check(url, PortPurpose::Readiness, cx)
             }
         }
     }
@@ -943,7 +987,7 @@ impl Workbench {
             bar = bar.child(btn(Open, can_open));
         }
         if t.tree.get(i).is_none() {
-            bar = bar.child(btn(Shell, s.probe.is_none()));
+            bar = bar.child(btn(Shell, !s.launch_pending()));
         }
         if running {
             bar = bar

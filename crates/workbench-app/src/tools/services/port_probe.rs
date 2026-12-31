@@ -40,7 +40,8 @@ impl Workbench {
                     r#"trap 'exit 0' INT
 print -r -- $$ >> .front-starts
 print -r -- "FRONT-LIVE"
-while true; do /bin/sleep 1; done
+while [[ ! -e .fail-service ]]; do /bin/sleep 0.2; done
+exit 23
 "#,
                 )
                 .unwrap();
@@ -123,13 +124,69 @@ while true; do /bin/sleep 1; done
                 assert!(self.tools.services[0].stopping.is_some());
             }
             13 => {
-                if s.started.is_some() || !pane.is_some_and(Pane::exited) {
+                if s.started.is_some() || s.probe.is_some() || !pane.is_some_and(Pane::exited) {
                     return false;
                 }
                 assert!(!s.ready && s.probe.is_none() && t.can_start(0));
                 assert_eq!(fs::read_to_string(starts).unwrap().lines().count(), 1);
                 eprintln!(
                     "Service endpoint cancel=true occupied_after_prompt=true retained=true ready=true lost=true stopped=true once=true"
+                );
+                self.service_action(0, Start, w, cx);
+            }
+            14 => {
+                if s.started.is_none()
+                    || !pane.is_some_and(|p| p.probe(c"FRONT-LIVE", c"IGNORE", false))
+                {
+                    return false;
+                }
+                let ep = cx.global_mut::<Endpoint>();
+                ep.listener = Some(TcpListener::bind(ep.address).unwrap());
+            }
+            15 => {
+                if !s.ready {
+                    return false;
+                }
+                fs::write(self.session.root.join(".fail-service"), "").unwrap();
+            }
+            16 => {
+                if s.started.is_some() || !s.occupied || !pane.is_some_and(Pane::exited) {
+                    return false;
+                }
+                assert!(s.stopped && !s.ready && t.can_start(0));
+                assert_eq!(t.status_label(0), tr("端口已被占用"));
+                self.service_action(0, Start, w, cx);
+            }
+            17 => {
+                if s.launch_pending() {
+                    return false;
+                }
+                assert!(s.occupied && s.started.is_none());
+                let ep = cx.global_mut::<Endpoint>();
+                assert_eq!(
+                    ep.listener.as_ref().unwrap().local_addr().unwrap(),
+                    ep.address
+                );
+                ep.listener = None;
+            }
+            18 => {
+                if s.occupied || s.probe.is_some() {
+                    return false;
+                }
+                assert!(s.stopped && !s.ready && t.can_start(0));
+                assert_eq!(t.status_label(0), tr("已停止"));
+                // The second service exits before its pane is released, when
+                // the terminal can no longer report a foreground process.
+                let jobs = fs::read_to_string(starts).unwrap();
+                let ids: Vec<_> = jobs.lines().map(|p| p.parse::<i32>().unwrap()).collect();
+                assert_eq!(ids.len(), 2);
+                assert_ne!(ids[0], ids[1]);
+                for job in ids {
+                    assert!(job > 1);
+                    eprintln!("M0 pid={job}");
+                }
+                eprintln!(
+                    "Service exit=23 residual=true restart_blocked=true released=true autostart=false"
                 );
                 w.remove_window();
             }
