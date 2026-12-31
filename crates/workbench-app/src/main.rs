@@ -4751,9 +4751,13 @@ fn main() {
         .as_ref()
         .and_then(|store| match store.prepare_launch() {
             Ok(None) => None,
-            Ok(Some(path)) => Some((
-                "工作区记录损坏，已恢复默认布局。原记录保存在",
-                path.display().to_string(),
+            Ok(Some(recovery)) => Some((
+                if recovery.restored {
+                    "工作区记录损坏，已恢复最近一次有效记录。原记录保存在"
+                } else {
+                    "工作区记录损坏，已恢复默认布局。原记录保存在"
+                },
+                recovery.quarantined.display().to_string(),
             )),
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Some((
                 "当前版本无法读取较新的工作区记录，原记录已保留。",

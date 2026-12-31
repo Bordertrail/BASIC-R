@@ -576,6 +576,9 @@ fn english(label: &'static str) -> &'static str {
         "全局快捷键" => "Global shortcut",
         "全局快捷键不可用" => "Global shortcut unavailable",
         "全选" => "Select All",
+        "工作区记录损坏，已恢复最近一次有效记录。原记录保存在" => {
+            "The workspace data was damaged. The last working copy was restored. The original is saved at"
+        }
         "工作区记录损坏，已恢复默认布局。原记录保存在" => {
             "The workspace data was damaged. The default layout was restored. The original is saved at"
         }

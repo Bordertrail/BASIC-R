@@ -208,6 +208,12 @@ impl Snapshot {
 #[derive(Clone)]
 pub struct Store(pub(crate) PathBuf, Option<PathBuf>);
 
+#[derive(Debug)]
+pub struct LaunchRecovery {
+    pub quarantined: PathBuf,
+    pub restored: bool,
+}
+
 impl Store {
     pub fn new(directory: PathBuf) -> Self {
         Self(directory, None)
@@ -230,18 +236,26 @@ impl Store {
         self.0.join("workspaces.json")
     }
 
+    fn checkpoint(&self) -> PathBuf {
+        self.0.join("workspaces.last-good.json")
+    }
+
     fn read(&self) -> io::Result<Index> {
+        Self::read_at(&self.path(), true)
+    }
+
+    fn read_at(path: &Path, allow_missing: bool) -> io::Result<Index> {
         let mut bytes = Vec::new();
         match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path())
+            .open(path)
         {
             Ok(file) if file.metadata()?.is_file() => {
                 file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?
             }
             Ok(_) => return Err(Error::other("工作区记录不是普通文件")),
-            Err(e) if e.kind() == ErrorKind::NotFound => {
+            Err(e) if allow_missing && e.kind() == ErrorKind::NotFound => {
                 return Ok(Index {
                     version: 1,
                     clipboard: Default::default(),
@@ -332,13 +346,20 @@ impl Store {
 
     /// Only launch may quarantine corrupt state. Normal saves always fail
     /// closed. Keep the original bytes, even if writing defaults later fails.
-    pub fn prepare_launch(&self) -> io::Result<Option<PathBuf>> {
+    pub fn prepare_launch(&self) -> io::Result<Option<LaunchRecovery>> {
         let _lock = self.lock()?;
         match self.read() {
             Ok(_) => return Ok(None),
             Err(e) if e.kind() == ErrorKind::InvalidData => {}
             Err(e) => return Err(e),
         }
+        let checkpoint = self.checkpoint();
+        let (next, corrupt_copy) = match Self::read_at(&checkpoint, false) {
+            Ok(good) => (Some(self.stage_index(&good)?), false),
+            Err(e) if e.kind() == ErrorKind::NotFound => (None, false),
+            Err(e) if e.kind() == ErrorKind::InvalidData => (None, true),
+            Err(e) => return Err(e),
+        };
         let directory = tempfile::Builder::new()
             .prefix("recovery-")
             .permissions(
@@ -347,18 +368,60 @@ impl Store {
             .tempdir_in(&self.0)?
             .keep();
         let backup = directory.join("workspaces.json");
-        fs::rename(self.path(), &backup)?;
+        if corrupt_copy {
+            fs::rename(&checkpoint, directory.join("workspaces.last-good.json"))?;
+        }
+        let restored = next.is_some();
+        if let Some(next) = next {
+            // Keep the damaged bytes reachable even across a power loss
+            // between saving the evidence and replacing the primary file.
+            fs::hard_link(self.path(), &backup)?;
+            File::open(&directory)?.sync_all()?;
+            next.persist(self.path()).map_err(|e| e.error)?;
+        } else {
+            fs::rename(self.path(), &backup)?;
+        }
         File::open(&directory)?.sync_all()?;
         File::open(&self.0)?.sync_all()?;
-        Ok(Some(backup))
+        Ok(Some(LaunchRecovery {
+            quarantined: backup,
+            restored,
+        }))
     }
 
     fn update(&self, edit: impl FnOnce(&mut Index)) -> io::Result<()> {
         let _lock = self.lock()?;
         let mut index = self.read()?;
         edit(&mut index);
+        let mut next = self.stage_index(&index)?;
+        // Never hard-link the two live copies: an in-place truncation of the
+        // primary must not also truncate the last known good configuration.
+        // Publish the backup only after the primary commit has succeeded.
+        let backup = (|| -> io::Result<_> {
+            use std::io::Seek;
+            if let Ok(meta) = fs::symlink_metadata(self.checkpoint())
+                && !meta.is_file()
+            {
+                return Err(Error::other("工作区备份不是普通文件"));
+            }
+            let mut copy = tempfile::NamedTempFile::new_in(&self.0)?;
+            next.as_file_mut().rewind()?;
+            io::copy(next.as_file_mut(), copy.as_file_mut())?;
+            copy.as_file().sync_data()?;
+            Ok(copy)
+        })();
+        next.persist(self.path()).map_err(|e| e.error)?;
+        if let Err(error) =
+            backup.and_then(|copy| copy.persist(self.checkpoint()).map_err(|e| e.error))
+        {
+            eprintln!("Workspace checkpoint unavailable: {error}");
+        }
+        File::open(&self.0)?.sync_all()
+    }
+
+    fn stage_index(&self, index: &Index) -> io::Result<tempfile::NamedTempFile> {
         let mut next = tempfile::NamedTempFile::new_in(&self.0)?;
-        let total = write_counted(&mut next, &index)?;
+        let total = write_counted(&mut next, index)?;
         if total > MAX_BYTES {
             let layouts = write_counted(io::sink(), &index.layouts)?;
             let browsers = write_counted(io::sink(), &index.browsers)?;
@@ -369,8 +432,7 @@ impl Store {
             )));
         }
         next.as_file().sync_all()?;
-        next.persist(self.path()).map_err(|e| e.error)?;
-        File::open(&self.0)?.sync_all()
+        Ok(next)
     }
 
     pub fn project_commands(&self, root: &Path) -> io::Result<Option<[String; 2]>> {
@@ -978,7 +1040,9 @@ mod tests {
         let store = Store::new(root.path().to_owned());
         let bad = b"{\"version\":1,";
         fs::write(store.path(), bad)?;
-        let backup = store.prepare_launch()?.expect("missing recovery copy");
+        let recovered = store.prepare_launch()?.expect("missing recovery copy");
+        assert!(!recovered.restored);
+        let backup = recovered.quarantined;
         assert_eq!(fs::read(&backup)?, bad);
         assert_eq!(
             backup.parent().unwrap().metadata()?.permissions().mode() & 0o777,
@@ -1001,6 +1065,89 @@ mod tests {
         assert!(store.record(root.path()).is_err());
         assert_eq!(fs::read(backup)?, bad);
         assert!(store.path().is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_restores_latest_tab_session_note_layout_and_selection() -> io::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let store = Store::new(root.join("state"));
+        let mut browser = BrowserState {
+            terminals: vec![TerminalTab {
+                directory: root.clone(),
+                codex: true,
+                session: Some("01234567-89ab-cdef-0123-456789abcdef".to_owned()),
+                note: Some("中文任务 😀".to_owned()),
+                ..Default::default()
+            }],
+            opened: Some("文件.txt".into()),
+            recent: vec!["文件.txt".into()],
+            ..Default::default()
+        };
+        browser.set_editor_position(Some(Position {
+            start: 4,
+            end: 8,
+            scroll_y: 1.25,
+        }));
+        let layout = ViewState {
+            layout: Layout::restored(0.37, 0.61),
+            collapsed: false,
+        };
+        store.save_session(&root, Some(layout), Some(browser.clone()), true)?;
+        store.record_at_quit(std::slice::from_ref(&root))?;
+        let good = fs::read(store.path())?;
+        assert_eq!(fs::read(store.checkpoint())?, good);
+        assert_ne!(
+            store.path().metadata()?.ino(),
+            store.checkpoint().metadata()?.ino()
+        );
+        assert_eq!(
+            store.checkpoint().metadata()?.permissions().mode() & 0o777,
+            0o600
+        );
+        fs::write(store.path(), b"truncated")?;
+        assert!(store.record(&root).is_err());
+        let result = store.prepare_launch()?.unwrap();
+        assert!(result.restored);
+        assert_eq!(fs::read(result.quarantined)?, b"truncated");
+        assert_eq!(store.state(&root)?, layout);
+        assert_eq!(store.saved_browser(&root)?, Some(browser));
+        assert_eq!(store.open_at_quit()?, [root]);
+        assert!(store.prepare_launch()?.is_none());
+        fs::remove_file(store.path())?;
+        assert!(store.prepare_launch()?.is_none());
+        assert!(store.recent()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_copies_are_quarantined_together_and_links_never_followed() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let store = Store::new(temp.path().to_owned());
+        fs::write(store.path(), b"bad")?;
+        let other = temp.path().join("other");
+        fs::write(&other, b"unrelated")?;
+        symlink(&other, store.checkpoint())?;
+        assert!(store.prepare_launch().is_err());
+        assert_eq!(fs::read(&other)?, b"unrelated");
+        assert_eq!(fs::read(store.path())?, b"bad");
+        fs::remove_file(store.checkpoint())?;
+        fs::write(store.checkpoint(), b"also bad")?;
+        let result = store.prepare_launch()?.unwrap();
+        assert!(!result.restored);
+        assert_eq!(fs::read(&result.quarantined)?, b"bad");
+        assert_eq!(
+            fs::read(
+                result
+                    .quarantined
+                    .with_file_name("workspaces.last-good.json")
+            )?,
+            b"also bad"
+        );
+        assert!(store.prepare_launch()?.is_none());
         Ok(())
     }
 

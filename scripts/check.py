@@ -1607,12 +1607,20 @@ if args.recovery or args.all:
         copies = list(state.glob("recovery-*/workspaces.json"))
         if len(copies)!=1 or copies[0].read_bytes()!=corrupt or json.loads(metadata.read_bytes())["version"]!=1:
             raise SystemExit("Invalid workspace quarantine")
+        checkpoint = state / "workspaces.last-good.json"
+        if checkpoint.read_bytes() != metadata.read_bytes() or checkpoint.samefile(metadata):
+            raise SystemExit("Missing independent workspace checkpoint")
+        metadata.write_bytes(b"damaged again")
+        check("--smoke",2,["Workspace notice 工作区记录损坏，已恢复最近一次有效记录", "M0 resize=true"],Path(directory))
+        copies = sorted(state.glob("recovery-*/workspaces.json"))
+        if sorted(p.read_bytes() for p in copies) != sorted([corrupt, b"damaged again"]):
+            raise SystemExit("Damaged workspace evidence was lost")
         future = b'{"version":42,"other":true}'
         metadata.write_bytes(future)
         check("--smoke",2,["Workspace notice 当前版本无法读取", "M0 resize=true"],Path(directory))
-        if metadata.read_bytes()!=future or copies!=list(state.glob("recovery-*/workspaces.json")):
+        if metadata.read_bytes()!=future or copies!=sorted(state.glob("recovery-*/workspaces.json")):
             raise SystemExit("Future workspace state was modified")
-        print("Workspace quarantine=true defaults=true future_unchanged=true")
+        print("Workspace quarantine=true defaults=true restored=true future_unchanged=true")
     if args.recovery:
         raise SystemExit(0)
 if args.restore or args.all:
