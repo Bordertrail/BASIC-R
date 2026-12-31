@@ -201,6 +201,15 @@ impl Workbench {
             self.pages.extra.len()
         );
         if let Some(p) = self.pages.current() {
+            if std::env::var_os("WB_RUNTIME_TEST").is_some() {
+                eprintln!(
+                    "Runtime blocked i={} step={} key_target={} marker={}",
+                    (n - 1) / 5,
+                    (n - 1) % 5,
+                    p.fixture_key_target_ready(),
+                    p.probe(c"V7", c"IGNORE", false)
+                );
+            }
             eprintln!(
                 "Surface options ready={} pid={} fail={} tail={} history={:?} progress={:?} exit={:?} closed={}",
                 p.ready(),

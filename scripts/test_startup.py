@@ -9,6 +9,21 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import startup
+import runtime_profiles
+
+
+class RuntimeFrames(unittest.TestCase):
+    def test_incomplete_and_duplicate_profiles_are_reported_as_failures(self):
+        cases = [("nofocus", None)]
+        frames = [f"Runtime sample i=0 step={step} data={[0]*12} grid={[0]*4}\n"
+                  for step in range(1, 5)]
+        def failure(lines):
+            return runtime_profiles.validate(Path("."), cases, "".join(lines))[0]
+        self.assertIn("nofocus", failure(frames[:3]))
+        self.assertIn("duplicate runtime sample", failure(frames + frames[:1]))
+        self.assertIn("completion", failure(frames))
+        self.assertIn("completion", failure(frames + ["Runtime profiles complete count=10\n"]))
+        self.assertIn("shape", failure([frames[0].replace("grid=[0, ", "grid=[")]))
 
 
 def fixture():

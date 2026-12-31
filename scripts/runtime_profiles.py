@@ -225,11 +225,27 @@ cold={}
 def validate(project,cases,output):
     frames={}
     for index,step,values,grid in re.findall(r"^Runtime sample i=(\d+) step=(\d+) data=(\[.*?\]) grid=(\[.*?\])",output,re.M):
-        frames.setdefault(int(index),{})[int(step)]=json.loads(values)+json.loads(grid)
-    if f"Runtime profiles complete count={len(cases)}" not in output:
-        raise AssertionError("incomplete runtime profiles")
-    if set(frames)!=set(range(len(cases))) or any(set(f)!={1,2,3,4} for f in frames.values()):
-        raise AssertionError("incomplete frame series")
+        row = frames.setdefault(int(index), {})
+        if int(step) in row:
+            return [f"duplicate runtime sample i={index} step={step}"]
+        try:
+            sample, metrics = json.loads(values), json.loads(grid)
+        except ValueError:
+            return [f"invalid runtime sample i={index} step={step}"]
+        if len(sample) != 12 or len(metrics) != 4 or not all(type(v) is int for v in sample + metrics):
+            return [f"invalid runtime sample shape i={index} step={step}"]
+        row[int(step)] = sample + metrics
+    # Report failed configurations through check.py's normal failure path.
+    # The app is already closed and its processes were checked. Subsequent
+    # independent groups can still run and the suite must still fail.
+    for i, (name, _) in enumerate(cases):
+        steps = sorted(frames.get(i, {}))
+        if steps != [1, 2, 3, 4]:
+            return [f"incomplete runtime frames for {name} i={i} steps={steps}"]
+    if set(frames) != set(range(len(cases))):
+        return ["unexpected runtime profile"]
+    if output.splitlines().count(f"Runtime profiles complete count={len(cases)}") != 1:
+        return ["missing or duplicate runtime completion"]
     rgb=b"\x1b]10;rgb:eeee/eeee/eeee\x07"
     responses={
         "title-report":rgb+b"\x1b]lCaseTitle\x1b\\","title":rgb+b"\x1b]lFixedTitle\x1b\\",
