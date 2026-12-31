@@ -9,7 +9,10 @@ import shutil
 import sys
 import tempfile
 
-import scratch
+if __package__:  # sparkle.sh imports scripts.bundle from the checkout root.
+    from . import scratch
+else:
+    import scratch
 
 NAME = "BASIC-R.app"
 IDENTIFIER = "dev.rustworkbench.app"

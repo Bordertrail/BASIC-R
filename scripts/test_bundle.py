@@ -2,6 +2,8 @@
 from pathlib import Path
 import base64
 import plistlib
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -11,6 +13,11 @@ from unittest.mock import patch
 
 
 class PublishTest(unittest.TestCase):
+    def test_sparkle_packaging_import_from_project_root(self):
+        subprocess.run([sys.executable, "-B", "-c",
+                        "from scripts.bundle import update_settings; update_settings({})"],
+                       cwd=Path(__file__).resolve().parents[1], check=True)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
