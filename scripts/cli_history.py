@@ -1,4 +1,4 @@
-"""Build two named histories through the local Codex stdio server.
+"""Build named histories through the local Codex stdio server.
 
 Only a new, isolated, signed-out profile is accepted. There is no turn/start,
 no user prompt and no action on the user's history or account.
@@ -12,7 +12,7 @@ import time
 from uuid import UUID
 
 
-def named_sessions(profile, project, env):
+def named_sessions(profile, project, env, count=2):
     assert profile == Path(env["CODEX_HOME"]) and not profile.is_symlink()
     assert sorted(x.name for x in profile.iterdir()) == ["config.toml"]
     assert profile.parent == project.parent == Path(env["HOME"]).parent
@@ -63,7 +63,7 @@ def named_sessions(profile, project, env):
             "capabilities": {"experimentalApi": True},
         })
         rpc("initialized", {}, notify=True)
-        for index in (1, 2):
+        for index in range(1, count + 1):
             session = rpc("thread/start", {
                 "cwd": str(project.resolve()), "modelProvider": "local_test",
                 "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": False,

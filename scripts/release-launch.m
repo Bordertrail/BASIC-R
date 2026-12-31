@@ -2,6 +2,7 @@
 // The parent never enumerates, activates or addresses other applications.
 #import <AppKit/AppKit.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <sys/resource.h>
 
 static BOOL measure(NSTask *child, NSTimeInterval elapsed) {
@@ -15,8 +16,12 @@ static BOOL measure(NSTask *child, NSTimeInterval elapsed) {
     NSMutableData *storage = [NSMutableData dataWithLength:len + 32 * sizeof(struct proc_fdinfo)];
     len = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, storage.mutableBytes, (int)storage.length);
     if (len <= 0 || !child.running) return NO;
-    fprintf(stderr, "Release sample elapsed=%.3f rss=%llu footprint=%llu fds=%zu\n",
-        elapsed, usage.ri_resident_size, usage.ri_phys_footprint, (size_t)len / sizeof(struct proc_fdinfo));
+    mach_timebase_info_data_t timebase = {0};
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS || !timebase.denom) return NO;
+    double cpu = (usage.ri_user_time + usage.ri_system_time) * (double)timebase.numer / timebase.denom / 1e9;
+    fprintf(stderr, "Release sample elapsed=%.3f rss=%llu footprint=%llu fds=%zu cpu_s=%.6f\n",
+        elapsed, usage.ri_resident_size, usage.ri_phys_footprint,
+        (size_t)len / sizeof(struct proc_fdinfo), cpu);
     return YES;
 }
 
