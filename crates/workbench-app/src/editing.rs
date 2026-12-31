@@ -251,11 +251,9 @@ impl Workbench {
                         s.browser.external = None;
                         s.refresh_tree(cx);
                         s.editor.dirty = s.unsaved();
-                        if !s.editor.dirty {
-                            s.clear_edit_checkpoint();
-                        }
                         s.browser.error = None;
                         s.notice = tr("已保存").into();
+                        s.checkpoint_after_save();
                         if !s.editor.dirty
                             && let Some(intent) = next
                         {
@@ -275,6 +273,7 @@ impl Workbench {
                         }
                         s.editor.dirty = true;
                         s.notice.clear();
+                        s.checkpoint_after_save();
                         if let Some(recovery) = error.get_ref().and_then(|err| {
                             err.downcast_ref::<workbench_services::files::SaveRecovery>()
                         }) {

@@ -30,7 +30,16 @@ impl Workbench {
                         eprintln!("Tabs restored=true active=true");
                     }
                 }
-                if let Some(case) = draft.as_deref() {
+                if draft.as_deref() == Some("fast-save") {
+                    assert!(!self.unsaved());
+                    assert!(self.source.fixture_editor_draft());
+                    std::fs::write(self.session.root.join(file), "外部修改").unwrap();
+                    self.save_editor(None, w, cx);
+                    // Consume the edit revision while the save is in flight.
+                    // A rejected save still needs a new crash checkpoint.
+                    assert!(self.editor.saving);
+                    self.poll_editor(cx);
+                } else if let Some(case) = draft.as_deref() {
                     assert_eq!(
                         self.source.text().as_deref(),
                         Some("崩溃前未保存的变更😀\ne\u{301}\n")
@@ -48,7 +57,14 @@ impl Workbench {
                 if self.editor.saving {
                     return;
                 }
-                if case == "conflict" {
+                if case == "fast-save" {
+                    assert!(self.editor.dirty && self.unsaved() && self.browser.error.is_some());
+                    assert_eq!(
+                        std::fs::read_to_string(self.session.root.join(file)).unwrap(),
+                        "外部修改"
+                    );
+                    eprintln!("Draft fast_save=true conflict=true dirty=true");
+                } else if case == "conflict" {
                     assert!(self.editor.dirty && self.browser.external.is_some());
                     assert_eq!(
                         self.source.text().as_deref(),

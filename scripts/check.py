@@ -1538,6 +1538,16 @@ if args.crash or args.all:
               base,resume=True,draft_restore="conflict")
         if source.read_text()!="外部修改" or draft.exists():
             raise SystemExit("Conflict or discarded checkpoint survived incorrectly")
+        # An edit followed immediately by Cmd-S can be observed for the first
+        # time while saving. A conflicting disk edit must leave a fresh draft.
+        for path, content in layout.items():
+            path.write_bytes(content)
+        source.write_bytes(original)
+        check("--restore-files",2,restored+["Draft fast_save=true conflict=true dirty=true"],
+              base,resume=True,draft_restore="fast-save")
+        if source.read_text()!="外部修改" or not draft.is_file() or draft.read_bytes()!=record:
+            raise SystemExit("A failed immediate save lost the pending draft")
+        draft.unlink()
         # Replay the exact crash snapshot. Discard + Reload in the first run
         # can legitimately move the cursor and persist another layout.
         for path, content in layout.items():

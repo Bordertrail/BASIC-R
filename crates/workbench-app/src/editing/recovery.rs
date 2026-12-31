@@ -33,6 +33,17 @@ impl Workbench {
         }
     }
 
+    // The editor poll can consume the most recent revision while Cmd-S has
+    // temporarily disabled writes. Do not wait for another keystroke after a
+    // refused save or snapshot text still being composed by the input method.
+    pub(super) fn checkpoint_after_save(&mut self) {
+        if !self.editor.dirty {
+            self.clear_edit_checkpoint();
+        } else if !self.source.composing() {
+            self.persist_edit(false);
+        }
+    }
+
     fn persist_edit(&mut self, moved: bool) {
         let Some(doc) = self
             .browser
