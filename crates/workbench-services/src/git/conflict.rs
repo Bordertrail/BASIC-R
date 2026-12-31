@@ -22,7 +22,7 @@ enum Working {
 #[derive(Debug, PartialEq, Eq)]
 struct Checkout {
     status: Status,
-    index: Vec<u8>,
+    index: [u8; 32],
     stamps: Vec<branches::Stamp>,
 }
 fn checkout(path: &Path) -> Result<Option<Box<Checkout>>> {

@@ -135,8 +135,13 @@ impl Status {
                 b'!' => continue,
                 _ => return Err(invalid()),
             };
-            let fields = record.splitn(n + 1, |b| *b == b' ').collect::<Vec<_>>();
-            let name = *fields.get(n).ok_or_else(invalid)?;
+            // Porcelain v2 has at most ten fields before the path. Keep
+            // borrowed slices on the stack and leave spaces in names intact.
+            let mut fields = [&[][..]; 11];
+            for (i, value) in record.splitn(n + 1, |b| *b == b' ').enumerate() {
+                fields[i] = value;
+            }
+            let name = fields[n];
             let xy = if kind == b'?' {
                 b"??".as_slice()
             } else {

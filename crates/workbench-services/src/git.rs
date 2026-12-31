@@ -254,6 +254,48 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
 fn read_git(dir: &Path, args: &[&str], token: Option<&file::ReadToken>) -> Result<Vec<u8>> {
     execute(dir, args, None, &[0], token, LIMIT)
 }
+
+// Only equality is needed to reject a stale index before writing. Hash the
+// complete raw output (including NULs and non-UTF-8 paths) while draining it.
+// Keep the same size limit and short diagnostic prefix as other Git reads.
+fn index_snapshot(mut input: impl Read) -> Result<([u8; 32], Vec<u8>)> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut diagnostic = Vec::new();
+    let mut total = 0;
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let n = match input.read(&mut chunk) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > LIMIT {
+            std::io::copy(&mut input, &mut std::io::sink())?;
+            return Err(Error::other("Git 返回内容超过 32 MiB，已停止处理"));
+        }
+        digest.update(&chunk[..n]);
+        diagnostic.extend_from_slice(&chunk[..n.min(12_000 - diagnostic.len())]);
+    }
+    Ok((digest.finalize().into(), diagnostic))
+}
+
+#[test]
+fn index_identity_includes_hidden_records_and_rejects_oversize_data() -> Result<()> {
+    let mut raw = vec![b'x'; 130_000];
+    raw.extend_from_slice(b"\0dir/\xff\0");
+    let (first, snippet) = index_snapshot(raw.as_slice())?;
+    assert_eq!(snippet, &raw[..12_000]);
+    raw[130_005] = 0xfe;
+    let (second, next) = index_snapshot(raw.as_slice())?;
+    assert_eq!(snippet, next);
+    assert_ne!(first, second);
+    assert!(index_snapshot(std::io::repeat(0).take(LIMIT as u64 + 1)).is_err());
+    Ok(())
+}
 /// NUL-delimited picker data only. Never use it to count, stage or commit.
 fn display_paths(bytes: &[u8]) -> Vec<String> {
     bytes
@@ -281,7 +323,7 @@ fn value(bytes: Vec<u8>) -> Result<String> {
 pub struct Repository {
     pub root: PathBuf,
     pub status: Status,
-    index: Vec<u8>,
+    index: [u8; 32],
     in_progress: Option<operation::Operation>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -352,7 +394,7 @@ impl Repository {
             ],
             token,
         )?)?;
-        let index = read_git(
+        let ((index, _), _) = execute_with(
             &root,
             &[
                 "diff",
@@ -364,7 +406,11 @@ impl Repository {
                 "-z",
                 "--",
             ],
+            None,
+            &[0],
             token,
+            index_snapshot,
+            |(_, diagnostic)| diagnostic,
         )?;
         let mut repo = Self {
             root,

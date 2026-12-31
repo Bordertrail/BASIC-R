@@ -66,29 +66,36 @@ impl Diff {
         let review = if let Some(english) = full_review {
             // Do not retain or display base85-encoded binary patches. The
             // digest includes the original bytes, including skipped lines.
-            let mut line = Vec::new();
             let mut bytes = Vec::new();
             let mut binary = false;
-            while reader.read_until(b'\n', &mut line)? != 0 {
-                consume(&line);
+            loop {
+                // Append directly to the review. A minified file can be one
+                // very long line and should not need a second full-size Vec.
+                let start = bytes.len();
+                if reader.read_until(b'\n', &mut bytes)? == 0 {
+                    break;
+                }
+                let line = &bytes[start..];
+                consume(line);
                 if binary && line.starts_with(b"diff --git ") {
-                    bytes.push(b'\n');
                     binary = false;
                 }
-                if !binary {
-                    if line.strip_suffix(b"\n").unwrap_or(&line) == b"GIT binary patch" {
-                        let label = if english {
-                            "Binary content differs"
-                        } else {
-                            "二进制内容存在差异"
-                        };
-                        bytes.extend_from_slice(label.as_bytes());
-                        binary = true;
+                if binary {
+                    bytes.truncate(start);
+                } else if line.strip_suffix(b"\n").unwrap_or(line) == b"GIT binary patch" {
+                    let label = if english {
+                        "Binary content differs\n"
                     } else {
-                        bytes.extend_from_slice(&line);
-                    }
+                        "二进制内容存在差异\n"
+                    };
+                    bytes.truncate(start);
+                    bytes.extend_from_slice(label.as_bytes());
+                    binary = true;
                 }
-                line.clear();
+            }
+            if binary {
+                // The separator is only needed if another file follows.
+                bytes.pop();
             }
             Some(
                 String::from_utf8(bytes)
@@ -351,4 +358,20 @@ fn binary_filter_resumes_at_the_next_file_and_never_translates_user_text() {
             "diff --git a/a b/a\n二进制内容存在差异\ndiff --git a/b b/b\n@@ -0,0 +1 @@\n+GIT binary patch\n+Binary content differs\n"
         )
     );
+}
+
+#[test]
+fn final_binary_patch_has_no_extra_newline_and_keeps_full_identity() {
+    let raw = b"diff --git a/x b/x\nGIT binary patch\nliteral 1\nX\n";
+    let found = Diff::read(&raw[..], Some(true)).unwrap();
+    assert_eq!(
+        found.review.as_deref(),
+        Some("diff --git a/x b/x\nBinary content differs")
+    );
+    assert_eq!(found.digest, Diff::read(&raw[..], None).unwrap().digest);
+    let mut other = raw.to_vec();
+    other.extend_from_slice(b"changed payload");
+    let changed = Diff::read(&other[..], Some(true)).unwrap();
+    assert_eq!(changed.review, found.review);
+    assert_ne!(changed.digest, found.digest);
 }
