@@ -34,6 +34,7 @@ fn main() {
     assert!(
         tool("python3")
             .current_dir(&root)
+            .arg("-B")
             .arg("scripts/shortcuts.py")
             .arg(&out)
             .arg(env::var("PROFILE").unwrap())
