@@ -712,6 +712,38 @@ bool wb_fixture_diff_escape(void *ptr,bool deliver){
     return true;
 }
 
+// Use the actual AppKit key-equivalent path, without posting system events.
+// The debug runner supplies an empty profile and a loopback Responses server.
+bool wb_fixture_question_key(void *ptr, const char *action){
+    WBTerminal *v=(__bridge WBTerminal *)ptr;
+    if(!testing || !getenv("WB_CLI_QUESTION") || !wb_fixture_local_responder(ptr))return false;
+    if(!strcmp(action,"plan") || !strcmp(action,"prompt")){
+        [v insertText:!strcmp(action,"plan")?@"/plan":@"wb-local-question-fixture"
+             replacementRange:NSMakeRange(NSNotFound,0)];
+        return true;
+    }
+    BOOL shift=!strncmp(action,"shift-",6);
+    if(shift)action+=6;
+    unsigned short code;
+    NSString *text;
+    NSEventModifierFlags flags=NSEventModifierFlagFunction|NSEventModifierFlagNumericPad;
+    if(!strcmp(action,"left")){code=kVK_LeftArrow;text=@"\uf702";}
+    else if(!strcmp(action,"right")){code=kVK_RightArrow;text=@"\uf703";}
+    else if(!strcmp(action,"down")){code=kVK_DownArrow;text=@"\uf701";}
+    else if(!strcmp(action,"enter")){code=kVK_Return;text=@"\r";flags=0;}
+    else return false;
+    if(shift)flags|=NSEventModifierFlagShift;
+    for(int phase=0;phase<2;phase++){
+        NSEvent *e=[NSEvent keyEventWithType:phase?NSEventTypeKeyUp:NSEventTypeKeyDown
+            location:NSZeroPoint modifierFlags:flags timestamp:NSProcessInfo.processInfo.systemUptime
+            windowNumber:v.window.windowNumber context:nil characters:text
+            charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
+        if(phase)[v keyUp:e];
+        else if(![v performKeyEquivalent:e])[v keyDown:e];
+    }
+    return true;
+}
+
 // Local responder test. No keystrokes are posted outside the fixture view.
 bool wb_fixture_equivalent(void *ptr,uint32_t step){
     WBTerminal *v=(__bridge WBTerminal *)ptr;

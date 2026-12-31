@@ -2498,6 +2498,15 @@ impl Pane {
         unsafe { wb_ready(self.terminal()) }
     }
     #[cfg(debug_assertions)]
+    pub fn fixture_question_key(&self, action: &CStr) -> bool {
+        unsafe extern "C" {
+            fn wb_fixture_question_key(ptr: *mut c_void, action: *const c_char) -> bool;
+        }
+        self.smoke
+            && self.kind == Kind::Codex
+            && unsafe { wb_fixture_question_key(self.terminal(), action.as_ptr()) }
+    }
+    #[cfg(debug_assertions)]
     pub fn fixture_equivalent(&self, step: u32) -> bool {
         unsafe extern "C" {
             fn wb_fixture_equivalent(ptr: *mut c_void, step: u32) -> bool;

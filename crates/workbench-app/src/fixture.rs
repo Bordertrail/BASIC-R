@@ -1,4 +1,5 @@
 //! Pointer input for isolated tests on the workbench’s own GPUI windows.
+mod cli;
 use super::*;
 use std::cell::RefCell;
 

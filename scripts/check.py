@@ -46,7 +46,7 @@ def check(mode, count, markers, *positional, **options):
         print(f"FAILED {failures[-1]}",flush=True)
         return False
 
-def _check(mode, count, markers, workspace=None, resume=False, splits=False, ordinary=False, quick=False, dock=False, inspector=False, diagnostics=False, services=False, documents=False, panel=None, automation=False, endpoint=None, intents=False, kitty=False, pickers=False, clip=False, crash=False, gitlists=False, startup=False, gitdraft=False, transfer=False, request=None, npm=None, child_launcher=False, fullscreen=False, styles=False, style_layout=False, restore_mode=None, managed=False, undo=False, readonly=False, drop=False, keys=False, typography=False, gitleave=False, editing=False, cli_recovery=False, manual_cli=False, cli_history=None, strip=False, tree=False, path_tree=None, drag_tree=False, outline=False, syntax=False, search=False, appearance=False, catalog=None, task_log=False, service_splits=False, history=False, reviewshots=False, project_exit=False, window_close=False, term_find=False, key_badge=False, scheme=False, surface_options=False, pixels=False, runtime=None, no_defaults=False, foreground=False, parent_sheet=None, position=None, viewer=False, draft_restore=None):
+def _check(mode, count, markers, workspace=None, resume=False, splits=False, ordinary=False, quick=False, dock=False, inspector=False, diagnostics=False, services=False, documents=False, panel=None, automation=False, endpoint=None, intents=False, kitty=False, pickers=False, clip=False, crash=False, gitlists=False, startup=False, gitdraft=False, transfer=False, request=None, npm=None, child_launcher=False, fullscreen=False, styles=False, style_layout=False, restore_mode=None, managed=False, undo=False, readonly=False, drop=False, keys=False, typography=False, gitleave=False, editing=False, cli_recovery=False, manual_cli=False, cli_history=None, strip=False, tree=False, path_tree=None, drag_tree=False, outline=False, syntax=False, search=False, appearance=False, catalog=None, task_log=False, service_splits=False, history=False, reviewshots=False, project_exit=False, window_close=False, term_find=False, key_badge=False, scheme=False, surface_options=False, pixels=False, runtime=None, no_defaults=False, foreground=False, parent_sheet=None, position=None, viewer=False, draft_restore=None, cli_question=False):
     with tempfile.TemporaryDirectory(prefix="M0 中文路径 ") as temp, contextlib.ExitStack() as cleanup:
         root = Path(temp)
         project = (workspace or root) / "项目 01"
@@ -399,6 +399,7 @@ def _check(mode, count, markers, workspace=None, resume=False, splits=False, ord
             if endpoint:
                 (profile / "config.toml").write_text(f"""
 model_provider = "local_test"
+cli_auth_credentials_store = "file"
 model = "gpt-5"
 check_for_update_on_startup = false
 [analytics]
@@ -413,6 +414,11 @@ requires_openai_auth = false
 """)
             screenshots = env.get("WB_SCREENSHOTS")
             env = {k: env[k] for k in ("USER", "TMPDIR") if k in env}
+            if cli_question:
+                assert mode == "--codex-check" and re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", endpoint)
+                env.update(WB_CLI_QUESTION=endpoint.rsplit(":", 1)[1], ZDOTDIR=str(home),
+                           CFFIXED_USER_HOME=str(home), HTTP_PROXY="http://127.0.0.1:9",
+                           HTTPS_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1,localhost")
             if manual_cli:
                 assert endpoint and mode == "--files-check" and not cli_recovery
                 env.update(WB_MANUAL_CLI="1", ZDOTDIR=str(home), CFFIXED_USER_HOME=str(home))
@@ -878,7 +884,7 @@ child.on('exit', (code) => process.exit(code ?? 1));
 
 parser=argparse.ArgumentParser()
 opts=parser.add_mutually_exclusive_group()
-for name in ("viewer","path-tree","position","files-routing","split-press","key-equivalent","git-reveal","menu-find","undo-find","transfer-find","split-find","find-routing","source-pinyin","pinyin-table","window-find","monitor","window-close","project-exit","quit-background","quit-sheet","quit","checkpoint","history","search-confirm","search","catalog","appearance","task-log","service-endpoint","service-timeout","service-history","service-undo","service-move","service-splits","service-layout","detach-project","detach-tools","syntax","outline","drag-tree","tree","strip","cli-history","manual-cli","cli-recovery","gitleave","typography","drop","readonly","managed","undo","styles","style-layout","fullscreen","nodechild","termrestore","project","gitdraft","transfer","expiry","reviewshots","startup","gitlists","intents","kitty","pickers","clip","keys","events","localevents","automation","panel","inspector","export-panel","diagnostics","services","documents","dock","quick","ordinary","splits","grab-layout","launcher","stress","all","codex","bulk","scroll-layout","term-find","key-badge","scheme","surface-options","pinyin-keys","pinyin-pages","pinyin-navigation","parent-sheets","git-foreground","runtime-options","surface-pixels","ime","restore","recovery","windows","files","crash","editing"):
+for name in ("cli-question","viewer","path-tree","position","files-routing","split-press","key-equivalent","git-reveal","menu-find","undo-find","transfer-find","split-find","find-routing","source-pinyin","pinyin-table","window-find","monitor","window-close","project-exit","quit-background","quit-sheet","quit","checkpoint","history","search-confirm","search","catalog","appearance","task-log","service-endpoint","service-timeout","service-history","service-undo","service-move","service-splits","service-layout","detach-project","detach-tools","syntax","outline","drag-tree","tree","strip","cli-history","manual-cli","cli-recovery","gitleave","typography","drop","readonly","managed","undo","styles","style-layout","fullscreen","nodechild","termrestore","project","gitdraft","transfer","expiry","reviewshots","startup","gitlists","intents","kitty","pickers","clip","keys","events","localevents","automation","panel","inspector","export-panel","diagnostics","services","documents","dock","quick","ordinary","splits","grab-layout","launcher","stress","all","codex","bulk","scroll-layout","term-find","key-badge","scheme","surface-options","pinyin-keys","pinyin-pages","pinyin-navigation","parent-sheets","git-foreground","runtime-options","surface-pixels","ime","restore","recovery","windows","files","crash","editing"):
     opts.add_argument("--"+name,action="store_true")
 args=parser.parse_args()
 # Only one native test session per checkout may own keyboard focus.
@@ -895,6 +901,12 @@ if screenshots := os.environ.get("WB_SCREENSHOTS"):
         fresh = tempfile.mkdtemp(prefix="rerun-", dir=destination)
         print("Window snapshot rerun",fresh,flush=True)
         os.environ["WB_SCREENSHOTS"]=fresh
+if args.cli_question:
+    import cli_question
+    with cli_question.provider() as endpoint:
+        check("--codex-check", 3, ["CLI question arrows=true shift=true answers=true isolated=true"],
+              endpoint=endpoint, cli_question=True)
+    raise SystemExit(0)
 if args.termrestore or args.all:
     with tempfile.TemporaryDirectory(prefix="终端恢复 ") as temp:
         for case in ("resume","again"):
