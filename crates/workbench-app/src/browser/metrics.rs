@@ -12,6 +12,39 @@ impl Workbench {
         RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    // Mount every tab before measuring idle memory. A never-attached shell
+    // need not have a drawable, so counting processes alone can miss leaks.
+    async fn cycle_tabs(owner: &WeakEntity<Self>, cx: &mut AsyncWindowContext, count: usize) {
+        for tab in 0..count {
+            let start = std::time::Instant::now();
+            crate::sheet::update_origin(owner, cx, |s, w, cx| s.switch_terminal(tab, w, cx));
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+                let mut bytes = 0;
+                crate::sheet::update_origin(owner, cx, |s, _, _| {
+                    assert_eq!(s.active, tab);
+                    bytes = s.shells[tab].frame_bytes(true);
+                });
+                if bytes > 0 {
+                    eprintln!(
+                        "WBMounted tab={tab} bytes={bytes} ms={:.2}",
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "missing tab frame {tab}"
+                );
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+        }
+    }
+
     async fn sample_idle(owner: &WeakEntity<Self>, cx: &mut AsyncWindowContext, count: usize) {
         assert!(matches!(count, 1 | 4 | 8));
         crate::sheet::update_origin(owner, cx, |s, w, cx| {
@@ -19,6 +52,10 @@ impl Workbench {
                 s.add_terminal(false, Launch::New, w, cx);
             }
         });
+        let cycle = std::env::var_os("WB_CYCLE_TABS").is_some();
+        if cycle {
+            Self::cycle_tabs(owner, cx, count).await;
+        }
         // Let the last shell finish mounting before starting the idle clock.
         cx.background_executor().timer(Duration::from_secs(3)).await;
         for index in 0..=60 {
@@ -39,9 +76,24 @@ impl Workbench {
                         assert!(d.probe(c"WBReady321", c"WBFailure", false));
                     }
                 }
+                if cycle && matches!(index, 0 | 5 | 15 | 60) {
+                    let hidden: u64 = s
+                        .shells
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != s.active)
+                        .map(|(_, pane)| pane.frame_bytes(false))
+                        .sum();
+                    let active = s.shells[s.active].frame_bytes(true);
+                    assert!(active > 0);
+                    eprintln!("WBFrames n={index} active={active} hidden={hidden}");
+                }
                 s.shells[s.active]
                     .idle_sample(index, RENDERS.load(std::sync::atomic::Ordering::Relaxed));
             });
+        }
+        if cycle {
+            Self::cycle_tabs(owner, cx, count).await;
         }
     }
     fn scroll_sample(

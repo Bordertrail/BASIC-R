@@ -2104,6 +2104,13 @@ impl Pane {
         }
         unsafe { wb_idle_sample(n, renders, self.terminal()) }
     }
+    #[cfg(all(feature = "startup-metrics", not(debug_assertions)))]
+    pub fn frame_bytes(&self, foreground: bool) -> u64 {
+        unsafe extern "C" {
+            fn wb_frame_bytes(ptr: *mut c_void, foreground: bool) -> u64;
+        }
+        unsafe { wb_frame_bytes(self.terminal(), foreground) }
+    }
     #[cfg(any(debug_assertions, feature = "startup-metrics"))]
     pub fn fixture_pid(&self) -> u64 {
         unsafe extern "C" {

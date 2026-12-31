@@ -271,7 +271,37 @@ def search_report(log):
             raise RuntimeError(f"Search first result P95 exceeded 300 ms ({p95:.3f})")
 
 
-def launch(exe, root, home, echo, scroll, idle=None, search=False):
+def cycle_report(log, expected):
+    """Every foreground shell must have a frame before and after the idle minute."""
+    mounts = re.findall(r"^WBMounted tab=(\d+) bytes=([1-9]\d*) ms=(\d+\.\d+)$", log, re.M)
+    if [int(m[0]) for m in mounts] != list(range(expected))*2:
+        raise RuntimeError("Missing foreground terminal frames before or after idle")
+    phases, snapshots, hidden = [], [], []
+    for line in log.splitlines():
+        if line.startswith("WBStorage "):
+            frame = re.fullmatch(r"WBStorage hidden=1 id=(\d+) seed=(\d+) purgeable=\d+", line)
+            if not frame:
+                raise RuntimeError("Background terminal is still visible")
+            hidden.append(frame.groups())
+        elif line.startswith("WBFrames "):
+            row = re.fullmatch(r"WBFrames n=(\d+) active=([1-9]\d*) hidden=(\d+)", line)
+            if not row or len(hidden) != expected-1:
+                raise RuntimeError("Incomplete terminal storage sample")
+            phases.append((int(row[1]), int(row[3])))
+            snapshots.append(hidden)
+            hidden = []
+    if [n for n, _ in phases] != [0, 5, 15, 60] or hidden:
+        raise RuntimeError("Missing or out-of-order terminal samples")
+    # Discarded buffers are allowed. A different non-empty buffer, or a new
+    # seed in the same buffer, indicates a hidden tab was redrawn.
+    for previous, current in zip(snapshots, snapshots[1:]):
+        if any(b[0] != "0" and a != b for a, b in zip(previous, current)):
+            raise RuntimeError("Background terminal changed during idle")
+    distribution("terminal remount", [float(m[2]) for m in mounts[expected:]])
+    print(f"\nHidden layers={expected-1} first_bytes={phases[0][1]} last_bytes={phases[-1][1]} changed=0")
+
+
+def launch(exe, root, home, echo, scroll, idle=None, search=False, cycle_tabs=False):
     home.mkdir()
     env = dict(HOME=str(home), CFFIXED_USER_HOME=str(home), ZDOTDIR=str(home),
                WB_TEST_STATE=str(home / "state"), GIT_CONFIG_GLOBAL="/dev/null",
@@ -285,6 +315,8 @@ def launch(exe, root, home, echo, scroll, idle=None, search=False):
         env["WB_SEARCH_METRICS"]="1"
     if idle:
         env["WB_IDLE_SHELLS"]=str(idle)
+        if cycle_tabs:
+            env["WB_CYCLE_TABS"]="1"
     start = time.time_ns()
     before = time.monotonic()
     try:
@@ -327,6 +359,8 @@ def launch(exe, root, home, echo, scroll, idle=None, search=False):
         search_report(log)
     if idle:
         idle_report(log,idle)
+        if cycle_tabs:
+            cycle_report(log, idle)
     return values
 
 
@@ -339,9 +373,12 @@ def main():
     mode.add_argument("--scroll", nargs="?", const="full", choices=["full", "crop"], help="measure 30 seconds of simultaneous scrolling")
     mode.add_argument("--drag", action="store_true", help="exercise GPUI divider and native terminal resizing for 30 seconds")
     mode.add_argument("--idle",type=int,choices=[1,4,8],help="sample the current process and its foreground shells for 60 seconds")
+    parser.add_argument("--cycle-tabs",action="store_true",help="display each shell before and after --idle")
     mode.add_argument("--search", action="store_true", help="time 101 distinct visible result transitions in the search sheet")
     mode.add_argument("--echo", action="store_true", help="measure 100 key events in one run")
     args = parser.parse_args()
+    if args.cycle_tabs and not args.idle:
+        parser.error("--cycle-tabs requires --idle")
     if args.analyze_scroll:
         try:
             scroll_report(args.analyze_scroll.read_text())
@@ -372,7 +409,7 @@ def main():
               "seq + cat" if args.scroll else "isolated zsh -fi", flush=True)
         for i in range(args.runs):
             try:
-                sample = launch(exe, root, root.parent / f"home{i}", args.echo, args.scroll, args.idle, args.search)
+                sample = launch(exe, root, root.parent / f"home{i}", args.echo, args.scroll, args.idle, args.search, args.cycle_tabs)
                 samples.append(sample)
                 print(i+1, *(f"{k}={v:.2f}" for k, v in sample.items()), flush=True)
             except (RuntimeError, subprocess.TimeoutExpired) as error:

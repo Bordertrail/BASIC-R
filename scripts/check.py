@@ -335,6 +335,8 @@ def _check(mode, count, markers, workspace=None, resume=False, splits=False, ord
         env.pop("WB_ORDINARY_TEST",None)
         if ordinary:
             env["WB_ORDINARY_TEST"]="1"
+            markers = [*(f"Inherited shell physical_pwd step={step} valid=true"
+                         for step in (61, 72, 93, 104)), *markers]
         env.pop("WB_GRAB_LAYOUT",None)
         if args.grab_layout or term_find in ("split","press"):
             env["WB_GRAB_LAYOUT"]="1"

@@ -107,10 +107,31 @@ impl Workbench {
 impl Workbench {
     #[cfg(debug_assertions)]
     pub(super) fn ordinary_check(&mut self, n: u32, w: &mut Window, cx: &mut Context<Self>) {
-        struct SheetDelay(u32);
-        impl Global for SheetDelay {}
-        let n = n.saturating_sub(cx.try_global::<SheetDelay>().map_or(0, |v| v.0));
-        const CWD_COMMAND: &str = "command = /bin/sh -c 'pwd -P; exec /bin/cat'\n";
+        #[derive(Default, Clone, Copy)]
+        struct Pending {
+            offset: u32,
+            step: u32,
+            polls: u32,
+        }
+        impl Global for Pending {}
+        fn wait_for_event(cx: &mut App, step: u32) -> bool {
+            let mut state = cx.try_global::<Pending>().copied().unwrap_or_default();
+            if state.step != step {
+                state.step = step;
+                state.polls = 0;
+            }
+            if state.polls >= 24 {
+                eprintln!("Ordinary event timed out step={step}");
+                return false;
+            }
+            state.polls += 1;
+            state.offset += 1;
+            cx.set_global(state);
+            true
+        }
+        let n = n.saturating_sub(cx.try_global::<Pending>().map_or(0, |v| v.offset));
+        const CWD_COMMAND: &str =
+            "command = /bin/sh -c 'pwd -P; echo WB-PWD-DONE; exec /bin/cat'\n";
         fn keys(cx: &App, custom: bool) -> bool {
             let mut ok = true;
             for (key, action, expected) in [
@@ -237,6 +258,13 @@ impl Workbench {
                     let all_off = matches!(n, 61 | 72);
                     let expected = if all_off || n == 104 { configured.as_path() } else { reported };
                     let context = if n < 61 { ChildContext::Tab } else { ChildContext::Window };
+                    // Window attachment can precede the first PTY read. Only
+                    // wait for the child's completion marker. A wrong path
+                    // after that marker is a failed check, never a retry.
+                    if n >= 61 && !p.probe(c"WB-PWD-DONE", c"pwd: ", false) {
+                        eprintln!("Ordinary waiting for physical pwd step={n}");
+                        return wait_for_event(cx, n);
+                    }
                     let actual = p.inherited_shell(context);
                     let cwd = p.directory();
                     let restored = p.restore_directory();
@@ -246,7 +274,14 @@ impl Workbench {
                         let path = std::ffi::CString::new(expected.as_os_str().as_encoded_bytes()).unwrap();
                         let printed = p.probe(&path, c"pwd: ", false);
                         eprintln!("Inherited shell physical_pwd step={n} valid={printed}");
-                        if !printed {return false;}
+                        if !printed {
+                            eprintln!(
+                                "Ordinary pwd mismatch step={n} restore_match={} cwd_match={:?}",
+                                restored.as_deref() == Some(expected),
+                                cwd.as_deref().map(|path| path == expected)
+                            );
+                            return false;
+                        }
                     }
                     // With all three inheritance switches off, restoration
                     // still needs the child's own configured directory.
@@ -501,10 +536,7 @@ impl Workbench {
                         // AppKit finishes ending the sheet on a later turn.
                         // The default-size command is disabled during the sheet.
                         if s.modal.is_some() || ghostty_host::titles::attached_sheet(w) {
-                            let delay=cx.try_global::<SheetDelay>().map_or(0, |v|v.0);
-                            if delay>=24{return false;}
-                            cx.set_global(SheetDelay(delay+1));
-                            return true;
+                            return wait_for_event(cx, n);
                         }
                         w.defer(cx, |w, cx| {
                             w.refresh();
@@ -627,7 +659,9 @@ impl Workbench {
                     96 | 102 => {
                         if n==102 {
                             let file=cx.global::<fonts::SettingsStore>().0.as_ref().unwrap().terminal_config().unwrap();
-                            std::fs::write(file,format!("{CWD_COMMAND}window-new-tab-position = end\ntab-inherit-working-directory = false\nwindow-inherit-font-size = false\nfont-size = 15\nworking-directory = \"{}\"\n",configured.display())).unwrap();
+                            // Deliberately start more slowly than two probe ticks.
+                            let delayed = CWD_COMMAND.replace("pwd -P", "/bin/sleep 0.8; pwd -P");
+                            std::fs::write(file,format!("{delayed}window-new-tab-position = end\ntab-inherit-working-directory = false\nwindow-inherit-font-size = false\nfont-size = 15\nworking-directory = \"{}\"\n",configured.display())).unwrap();
                             s.terminal_config(false,cx);
                             if s.notice!="已重新载入终端配置"{return false;}
                         }

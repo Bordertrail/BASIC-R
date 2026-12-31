@@ -54,6 +54,30 @@ class SearchTests(unittest.TestCase):
                 startup.search_report(self.log().replace(old,new))
 
 
+class TabCycleTests(unittest.TestCase):
+    def sample(self):
+        mounts = [f"WBMounted tab={i} bytes=4096 ms=15.00" for i in range(4)]
+        rows = mounts[:]
+        for n in (0, 5, 15, 60):
+            rows.extend(f"WBStorage hidden=1 id={10+i} seed=2 purgeable=1" for i in range(3))
+            rows.append(f"WBFrames n={n} active=4096 hidden=12288")
+        return "\n".join(rows+mounts)
+
+    def test_warm_return_and_discard(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            startup.cycle_report(self.sample(), 4)
+            startup.cycle_report(self.sample().replace("id=10 seed=2", "id=0 seed=0"), 4)
+        self.assertIn("Hidden layers=3 first_bytes=12288 last_bytes=12288 changed=0", output.getvalue())
+
+    def test_reject_empty_active_frame_unhidden_changed_and_missing_layers(self):
+        for old, new in (("tab=2", "tab=1"), ("bytes=4096", "bytes=0"),
+                         ("active=4096", "active=0"), ("hidden=1 ", "hidden=0 "),
+                         ("n=15 ", "n=60 "), ("seed=2", "seed=3"), ("id=12", "id=13"),
+                         ("WBStorage", "missing"), ("WBFrames", "missing")):
+            with self.subTest(old=old), self.assertRaises(RuntimeError):
+                startup.cycle_report(self.sample().replace(old, new, 1), 4)
+
+
 class ScrollTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -234,7 +234,11 @@ bool wb_stage_config(const char *path,bool defaults){
     if(testing && (getenv("WB_ORDINARY_TEST") || getenv("WB_PROJECT_EXIT") ||
                    getenv("WB_WINDOW_UNDO_TEST") || !strcmp(getenv("WB_SERVICE_SPLITS") ?: "", "history"))){
         NSString *fixture=[NSString stringWithContentsOfFile:[NSString stringWithUTF8String:path] encoding:NSUTF8StringEncoding error:NULL];
-        if([fixture hasPrefix:@"command = /bin/cat\n"] ||
+        // Keep the exact command allowlist in sync with ordinary_check.
+        BOOL ordinaryPwd=getenv("WB_ORDINARY_TEST") &&
+            ([fixture hasPrefix:@"command = /bin/sh -c 'pwd -P; echo WB-PWD-DONE; exec /bin/cat'\n"] ||
+             [fixture hasPrefix:@"command = /bin/sh -c '/bin/sleep 0.8; pwd -P; echo WB-PWD-DONE; exec /bin/cat'\n"]);
+        if(ordinaryPwd || [fixture hasPrefix:@"command = /bin/cat\n"] ||
            [fixture hasPrefix:@"command = /bin/sh -c 'pwd -P; exec /bin/cat'\n"])
             wbConfiguredCat=wbCandidate;
     }

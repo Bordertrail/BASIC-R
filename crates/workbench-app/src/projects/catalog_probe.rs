@@ -493,6 +493,28 @@ impl Workbench {
         let ready = |s: &Self, expected: &str| {
             s.browser.document.is_some() && s.source.text().as_deref() == Some(expected)
         };
+        // A completed save does not mean the source view is the current
+        // AppKit responder. Don't advance past an action that wasn't sent.
+        // Query the menu first so an unavailable command cannot be invoked
+        // twice while we wait for the expected undo/redo state.
+        let history = |label: &str, invoke, keyboard, expected| {
+            if !active
+                || !self.source.view.focus_handle(cx).is_focused(w)
+                || self.source.fixture_source_history(0, false) != expected
+            {
+                return false;
+            }
+            let mask = if invoke == 0 {
+                expected
+            } else {
+                self.source.fixture_source_history(invoke, keyboard)
+            };
+            if mask < 0 {
+                return false;
+            }
+            eprintln!("Source history {label}={mask}");
+            true
+        };
         let peer = find(&child, cx);
         let web = |s: &Self| s.web.as_ref().unwrap().fixture_preview_stats(false);
         // BASIC's preview buttons leave the terminal query and responder intact.
@@ -799,11 +821,7 @@ impl Workbench {
                     eprintln!("Window save clean_enabled=true");
                     return false;
                 }
-                eprintln!(
-                    "Source history clean={}",
-                    self.source.fixture_source_history(0, false)
-                );
-                self.source.edit_probe()
+                history("clean", 0, false, 0) && self.source.edit_probe()
             }
             46 if self.editor.dirty && w.is_action_available(&SaveDocument, cx) => {
                 self.shells[0].view.focus_handle(cx).focus(w, cx);
@@ -848,42 +866,21 @@ impl Workbench {
                     .ok()
                     == Some("move") =>
             {
-                eprintln!("Window save immediate=true clean_after=true");
                 // Exercise an actual NSTextView edit. The private pasteboard
                 // import below bypasses AppKit's normal paste command.
-                eprintln!(
-                    "Source history edited={}",
-                    self.source.fixture_source_history(1, false)
-                );
+                if !history("edited", 1, false, 1) {
+                    return false;
+                }
+                eprintln!("Window save immediate=true clean_after=true");
                 true
             }
-            51 if ready(self, "修改😀") && self.editor.dirty => {
-                eprintln!(
-                    "Source history undone={}",
-                    self.source.fixture_source_history(2, false)
-                );
-                true
-            }
+            51 if ready(self, "修改😀") && self.editor.dirty => history("undone", 2, false, 3),
             52 if ready(self, "立即保存😀") && !self.unsaved() && !self.editor.dirty => {
-                eprintln!(
-                    "Source history redone={}",
-                    self.source.fixture_source_history(1, true)
-                );
-                true
+                history("redone", 1, true, 1)
             }
-            53 if ready(self, "修改😀") && self.editor.dirty => {
-                eprintln!(
-                    "Source history key_undo={}",
-                    self.source.fixture_source_history(2, true)
-                );
-                true
-            }
+            53 if ready(self, "修改😀") && self.editor.dirty => history("key_undo", 2, true, 3),
             54 if ready(self, "立即保存😀") && !self.unsaved() && !self.editor.dirty => {
-                eprintln!(
-                    "Source history key_redo={}",
-                    self.source.fixture_source_history(0, false)
-                );
-                self.source.fixture_source_import()
+                history("key_redo", 0, false, 1) && self.source.fixture_source_import()
             }
             55 if self.editor.dirty
                 && ready(self, "粘贴👩‍💻e\u{301}")
