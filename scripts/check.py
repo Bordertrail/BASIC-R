@@ -16,7 +16,7 @@ import re
 import subprocess
 import tempfile
 import time
-from window_session import capture_group, window_session
+from window_session import capture_group, git_window_timeout, window_session
 
 app = Path(os.environ.get("WB_BUNDLE", "dist/BASIC-R.app")).resolve()
 exe = app / "Contents/MacOS/BASIC-R"
@@ -690,6 +690,8 @@ child.on('exit', (code) => process.exit(code ?? 1));
                 raise WindowFailure(f"Runtime {runtime}: {unresolved}")
         if keys and "Keys timeout waiting for active terminal" in output:
             raise WindowFailure("Keys timeout waiting for active terminal")
+        if foreground and (failure := git_window_timeout(output)):
+            raise WindowFailure(failure)
         if gitdraft and (failure:=re.search(r"^(?:Conflict file failed|Git draft failed|Merge history unavailable|Git submodule failed|Conflict menu timed out) .+$",output,re.M)):
             raise WindowFailure(failure[0])
         if gitlists and (failure := re.search(r"^(?:Git paging failed|Remote stale failure) .+$",output,re.M)):

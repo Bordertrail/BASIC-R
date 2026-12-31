@@ -16,10 +16,21 @@ import install_local
 import scratch
 import update_fixture
 from bundle import NAME
-from window_session import capture_group, window_session
+from window_session import capture_group, git_window_timeout, window_session
 
 
 class WindowCaptures(unittest.TestCase):
+    def test_foreground_timeout_identifies_last_matching_sample(self):
+        active = "Git switch n=8 retry=0 active=true loading=false repo=true"
+        lost = "Git switch n=9 retry=60 active=false loading=false"
+        failure = "Git activation timeout step=8"
+        output = "\n".join([active, lost.replace("60", "0"), lost + " repo=true",
+                            failure, lost.replace("false", "true")])
+        self.assertEqual(git_window_timeout(output), f"{failure} ({lost})")
+        self.assertEqual(git_window_timeout(active + "\n" + failure), failure)
+        self.assertIsNone(git_window_timeout(active + "\nGit activation invalidated=true"))
+        self.assertEqual(git_window_timeout("Git reveal timeout step=1"), "Git reveal timeout step=1")
+
     def test_shared_fixtures_have_one_capture_producer_per_group(self):
         for probe in (
             {"kitty": "keys"}, {"foreground": "reveal"},

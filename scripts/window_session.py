@@ -1,8 +1,24 @@
 """Keep an isolated UI test's app available between launches."""
 from contextlib import ExitStack
 import fcntl
+import re
 
 from cleanup import ROOT, locked
+
+
+def git_window_timeout(output):
+    """Report the last window state before a missing capture hides the cause."""
+    failure = re.search(r"^Git (activation|reveal) timeout step=(\d+)$", output, re.M)
+    if not failure:
+        return None
+    if failure[1] == "reveal":
+        return failure[0]
+    # The driver counts finished steps. The probe reports the step under test.
+    step = int(failure[2]) + 1
+    samples = re.findall(
+        rf"^Git switch n={step} retry=\d+ active=(?:true|false) loading=(?:true|false)\b",
+        output[:failure.start()], re.M)
+    return f"{failure[0]} ({samples[-1]})" if samples else failure[0]
 
 
 def capture_group(options):
