@@ -1,10 +1,11 @@
 """Check configuration declarations against the matrix, without a reference checkout."""
 from pathlib import Path
 import hashlib
+import os
 import re
 
 root = Path(__file__).resolve().parents[1]
-zig = root / ".cache/ghostty/src/config/Config.zig"
+zig = Path(os.environ.get("BASIC_R_BUILD_ROOT") or root) / ".cache/ghostty/src/config/Config.zig"
 baseline = "d27011bddca9e35c9f82adf87bcfb3701a64ffd064c9a295304ac24e087d4cfa"
 if hashlib.sha256(zig.read_bytes()).hexdigest() != baseline:
     raise SystemExit("Configuration source changed. Review against the recorded BASIC revision.")

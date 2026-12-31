@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")/.."
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-16.4.app ]]; then
     export DEVELOPER_DIR=/Applications/Xcode-16.4.app/Contents/Developer
@@ -7,6 +8,9 @@ fi
 mkdir -p target
 run=$(mktemp -d "$PWD/target/checks-XXXXXX")
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$run/helpers/cargo}"
+if [[ -z "${BASIC_R_BUILD_ROOT:-}" && ! -d .cache/ghostty ]]; then
+    export BASIC_R_BUILD_ROOT="$run/helpers/inputs"
+fi
 export WB_BUNDLE="${WB_BUNDLE:-$run/helpers/BASIC-R.app}"
 finish_checks() {
     rm -rf -- "$run/helpers"

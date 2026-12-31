@@ -12,6 +12,7 @@ fn main() {
         .expect("workspace path");
     // Only debug probes can link the disposable instrumented Zig build.
     println!("cargo:rerun-if-env-changed=WB_ENGINE_PROBE");
+    println!("cargo:rerun-if-env-changed=BASIC_R_BUILD_ROOT");
     let kit = if let Ok(name) = env::var("WB_ENGINE_PROBE") {
         assert_eq!(env::var("PROFILE").as_deref(), Ok("debug"));
         assert!(
@@ -24,7 +25,11 @@ fn main() {
             .join(name)
             .join("ghostty/macos/GhosttyKit.xcframework/macos-arm64")
     } else {
-        root.join(".cache/ghostty/macos/GhosttyKit.xcframework/macos-arm64")
+        let inputs = env::var_os("BASIC_R_BUILD_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.clone());
+        assert!(inputs.is_absolute(), "build root must be absolute");
+        inputs.join(".cache/ghostty/macos/GhosttyKit.xcframework/macos-arm64")
     };
     let bridge = root.join("native/bridge.m");
     println!(

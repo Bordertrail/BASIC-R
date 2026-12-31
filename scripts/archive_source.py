@@ -104,7 +104,7 @@ def verify_build(root):
             (project / ".cache").mkdir(exist_ok=True)
             shutil.copyfile(spark, project / ".cache" / spark.name)
         env = dict(os.environ, CARGO_TARGET_DIR=str(project / "target"))
-        for key in ("CARGO_BUILD_BUILD_DIR", "WB_BUNDLE", "WB_ENGINE_PROBE"):
+        for key in ("CARGO_BUILD_BUILD_DIR", "BASIC_R_BUILD_ROOT", "WB_BUNDLE", "WB_ENGINE_PROBE"):
             env.pop(key, None)
         subprocess.run(["scripts/installer.sh"], cwd=project, env=env, check=True)
         version.verify(project / "dist" / f"release-{build.number}" / "BASIC-R.app", build)

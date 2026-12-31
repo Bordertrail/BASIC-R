@@ -29,7 +29,8 @@ def prepare(project,group):
     root=project/".runtime"
     root.mkdir()
     if group=="variable":
-        fonts=list(Path(".cache/ghostty/zig-pkg").glob("*/fonts/variable/JetBrainsMono*.ttf"))
+        inputs=Path(os.environ.get("BASIC_R_BUILD_ROOT") or ".")
+        fonts=list((inputs/".cache/ghostty/zig-pkg").glob("*/fonts/variable/JetBrainsMono*.ttf"))
         assert len(fonts)==2,fonts
         for font in fonts:
             (root/("italic.ttf" if "Italic" in font.name else "normal.ttf")).symlink_to(font.resolve())

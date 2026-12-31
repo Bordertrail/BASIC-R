@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build in a fresh staging directory. Never run Installer or write into /Applications.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")/.."
 mkdir -p target
 stage=$(mktemp -d "$PWD/target/installer.XXXXXX")

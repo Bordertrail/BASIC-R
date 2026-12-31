@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 cd "$(dirname "$0")/.."
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode-16.4.app ]]; then
     export DEVELOPER_DIR=/Applications/Xcode-16.4.app/Contents/Developer
@@ -21,6 +22,12 @@ trap 'rm -rf -- "$stage"' EXIT
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
     export CARGO_TARGET_DIR="$stage/cargo"
 fi
+# An explicit engine.sh build is a reusable development dependency. Otherwise
+# keep the compiler, Zig sources, native kit and Sparkle inside this stage.
+if [[ -z "${BASIC_R_BUILD_ROOT:-}" && ! -d .cache/ghostty ]]; then
+    export BASIC_R_BUILD_ROOT="$stage/inputs"
+fi
+ghostty="${BASIC_R_BUILD_ROOT:-$PWD}/.cache/ghostty"
 snapshot="$stage/version.json"
 python3 -B scripts/version.py freeze "$snapshot"
 scripts/engine.sh
@@ -61,7 +68,8 @@ cp resources/project-shell/.zshenv "$res/project-shell/"
 # change cannot silently ship an outdated icon on a headless builder.
 (cd resources && shasum -a 256 -c BASIC-R.iconset.sha256)
 cp resources/BASIC-R.icns "$res/BASIC-R.icns"
-(cd .cache/ghostty && shasum -a 256 -c ../../native/ghostty-icons.sha256)
+icon_manifest="$PWD/native/ghostty-icons.sha256"
+(cd "$ghostty" && shasum -a 256 -c "$icon_manifest")
 mkdir -p "$res/icons"
 cp vendor/gpui/LICENSE-APACHE "$res/gpui-LICENSE"
 cp vendor/gpui_platform_macos/LICENSE-APACHE "$res/gpui_platform_macos-LICENSE"
@@ -72,18 +80,18 @@ done
 cp vendor/swift-cmark/COPYING "$res/swift-cmark-LICENSE"
 cp vendor/jetbrains-mono/OFL.txt "$res/JetBrainsMono-OFL.txt"
 cp vendor/jetbrains-mono/AUTHORS.txt "$res/JetBrainsMono-AUTHORS.txt"
-cp .cache/ghostty/LICENSE "$res/Ghostty-LICENSE"
-cp .cache/ghostty/macos/Assets.xcassets/ResetZoom.imageset/ResetZoom.pdf "$res/icons/ResetZoom.pdf"
+cp "$ghostty/LICENSE" "$res/Ghostty-LICENSE"
+cp "$ghostty/macos/Assets.xcassets/ResetZoom.imageset/ResetZoom.pdf" "$res/icons/ResetZoom.pdf"
 cp resources/BASIC-R.iconset/icon_128x128@2x.png "$res/icons/official.png"
-for layer in ".cache/ghostty/macos/Assets.xcassets/Custom Icon/"*.imageset/*.png; do
+for layer in "$ghostty/macos/Assets.xcassets/Custom Icon/"*.imageset/*.png; do
     cp "$layer" "$res/icons/"
 done
 for variant in Blueprint Chalkboard Microchip Glass Holographic Paper Retro Xray; do
     name=$(printf '%s' "$variant" | tr '[:upper:]' '[:lower:]')
-    cp ".cache/ghostty/macos/Assets.xcassets/Alternate Icons/${variant}Image.imageset/macOS-AppIcon-1024px.png" "$res/icons/$name.png"
+    cp "$ghostty/macos/Assets.xcassets/Alternate Icons/${variant}Image.imageset/macOS-AppIcon-1024px.png" "$res/icons/$name.png"
 done
-ditto .cache/ghostty/zig-out/share/ghostty "$res/ghostty"
-ditto .cache/ghostty/zig-out/share/terminfo "$res/terminfo"
+ditto "$ghostty/zig-out/share/ghostty" "$res/ghostty"
+ditto "$ghostty/zig-out/share/terminfo" "$res/terminfo"
 ditto "$executable" "$app/Contents/MacOS/BASIC-R"
 # The bundled shell integration invokes $GHOSTTY_BIN_DIR/ghostty.
 ln -s BASIC-R "$app/Contents/MacOS/ghostty"
@@ -110,6 +118,9 @@ codesign --verify --deep --strict "$app"
 unlink "$snapshot"
 if [[ "$CARGO_TARGET_DIR" == "$stage/cargo" ]]; then
     rm -rf -- "$stage/cargo"
+fi
+if [[ "${BASIC_R_BUILD_ROOT:-}" == "$stage/inputs" ]]; then
+    rm -rf -- "$stage/inputs"
 fi
 python3 scripts/bundle.py publish "$destination" "$app"
 trap - EXIT

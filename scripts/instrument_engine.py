@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 
 root=Path(__file__).resolve().parents[1]
-zig=root/".cache/tools/zig-aarch64-macos-0.17.1/zig"
 def instrument(source,name,old,new):
     path=source/"src"/name
     data=path.read_text()
@@ -19,8 +18,12 @@ def instrument(source,name,old,new):
 
 def build(out):
     source=out/"ghostty"
-    subprocess.run(["scripts/engine.sh"],cwd=root,check=True)
-    subprocess.run(["/bin/cp","-cR",root/".cache/ghostty",source],check=True)
+    env=dict(os.environ,DEVELOPER_DIR=os.getenv("DEVELOPER_DIR","/Applications/Xcode-16.4.app/Contents/Developer"))
+    inputs=Path(env.get("BASIC_R_BUILD_ROOT") or (root if (root/".cache/ghostty").is_dir() else out/"inputs"))
+    env["BASIC_R_BUILD_ROOT"]=str(inputs)
+    zig=inputs/".cache/tools/zig-aarch64-macos-0.17.1/zig"
+    subprocess.run(["scripts/engine.sh"],cwd=root,env=env,check=True)
+    subprocess.run(["/bin/cp","-cR",inputs/".cache/ghostty",source],check=True)
     instrument(source,"renderer/generic.zig",'log.info("created display link", .{});',
                'std.debug.print("QA display link created\\n", .{});')
     instrument(source,"renderer/generic.zig","if (!self.config.vsync) return;",
@@ -33,9 +36,9 @@ def build(out):
                "const status = CGSSetWindowBackgroundBlurRadius(")
     instrument(source,"apprt/embedded.zig",'@intCast(config.@"background-blur".cval()),\n        );',
                '@intCast(config.@"background-blur".cval()),\n        );\n        std.debug.print("QA blur radius={d} status={d}\\n", .{config.@"background-blur".cval(),status});')
-    env=dict(os.environ,DEVELOPER_DIR=os.getenv("DEVELOPER_DIR","/Applications/Xcode-16.4.app/Contents/Developer"))
+    build_env=dict(env,ZIG_LOCAL_CACHE_DIR=str(out/"zig-cache"),ZIG_GLOBAL_CACHE_DIR=str(out/"global-cache"))
     subprocess.run([zig,"build","-Demit-macos-app=false","-Demit-xcframework=true","-Dxcframework-target=native",
-                    "-Doptimize=ReleaseFast"],env=env,cwd=source,check=True)
+                    "-Doptimize=ReleaseFast"],env=build_env,cwd=source,check=True)
     archive=source/"macos/GhosttyKit.xcframework/macos-arm64/libghostty-internal.a"
     if b"QA page compressed" not in archive.read_bytes():
         raise RuntimeError("Missing diagnostic marker")
