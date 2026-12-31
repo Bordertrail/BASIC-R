@@ -1,6 +1,7 @@
 //! Read only identifiers and ownership metadata. Do not inspect prompts or credentials.
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags};
 use std::{
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -26,6 +27,14 @@ pub fn footer(screen: &str) -> Option<String> {
         }
     })
 }
+/// A foreground CLI process sampled by the owning terminal. The start
+/// timestamp disambiguates recycled macOS process ids.
+pub struct Observation<'a> {
+    pub cwd: &'a Path,
+    pub process: [u64; 3],
+    pub visible: Option<&'a str>,
+}
+
 pub struct History(PathBuf);
 impl History {
     pub fn configured() -> Option<Self> {
@@ -94,50 +103,156 @@ impl History {
     pub fn identify_before(
         &self,
         cwd: &Path,
-        [pid, secs, micros]: [u64; 3],
+        process: [u64; 3],
         visible: Option<&str>,
         deadline: Option<Instant>,
     ) -> Option<String> {
-        let state = self.open_before("state_", deadline)?;
-        let mut saved=state.prepare("SELECT id FROM threads WHERE id=?1 AND cwd=?2 AND archived=0 AND source IN ('cli','vscode') AND (thread_source IS NULL OR thread_source='user') LIMIT 1").ok()?;
-        let cwd = cwd.to_str()?;
-        if let Some(id) = visible.and_then(normalize)
-            && saved.exists([id.as_str(), cwd]).ok()?
-        {
-            return Some(id);
-        }
-        let logs = self.open_before("logs_", deadline)?;
-        let mut stmt=logs.prepare("SELECT DISTINCT thread_id FROM logs WHERE ts>=?1 AND (ts>?1 OR ts_nanos>=?2) AND process_uuid LIKE ?3 AND thread_id IS NOT NULL LIMIT 65").ok()?;
-        let mut rows = stmt
-            .query(params![
-                secs,
-                micros.checked_mul(1000)?,
-                format!("pid:{pid}:%")
-            ])
-            .ok()?;
-        let mut candidate = None;
-        let mut count = 0;
-        while let Some(row) = rows.next().ok()? {
-            count += 1;
-            if count > 64 {
-                return None;
-            }
-            if let Some(id) = normalize(&row.get::<_, String>(0).ok()?)
-                && saved.exists([id.as_str(), cwd]).ok()?
-            {
-                if candidate.as_ref().is_some_and(|prior| prior != &id) {
-                    return None;
-                }
-                candidate = Some(id);
-            }
-        }
-        candidate
+        self.identify_batch(
+            &[Observation {
+                cwd,
+                process,
+                visible,
+            }],
+            deadline,
+        )
+        .pop()?
     }
+
+    /// Share read-only connections for one observation only. Never keep an
+    /// open handle across ticks: the CLI can rotate or upgrade its databases.
+    pub fn identify_batch(
+        &self,
+        probes: &[Observation<'_>],
+        deadline: Option<Instant>,
+    ) -> Vec<Option<String>> {
+        let mut found = vec![None; probes.len()];
+        if probes.is_empty() {
+            return found;
+        }
+        let Some(state) = self.open_before("state_", deadline) else {
+            return found;
+        };
+        let Ok(mut saved) = state.prepare(
+            "SELECT id FROM threads WHERE id=?1 AND cwd=?2 AND archived=0
+             AND source IN ('cli','vscode') AND (thread_source IS NULL OR thread_source='user') LIMIT 1"
+        ) else { return found; };
+        let mut pending: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut earliest = u64::MAX;
+        for (i, probe) in probes.iter().enumerate() {
+            let Some(cwd) = probe.cwd.to_str() else {
+                continue;
+            };
+            if let Some(visible) = probe.visible {
+                // A visible id must match this directory. An older log entry
+                // may belong to a different thread in the same process.
+                found[i] = normalize(visible)
+                    .filter(|id| saved.exists([id.as_str(), cwd]).unwrap_or(false));
+            } else {
+                let [pid, seconds, micros] = probe.process;
+                if pid == 0 || micros >= 1_000_000 {
+                    continue;
+                }
+                pending.entry(pid.to_string()).or_default().push(i);
+                earliest = earliest.min(seconds);
+            }
+        }
+        if pending.is_empty() {
+            return found;
+        }
+        let Some(logs) = self.open_before("logs_", deadline) else {
+            return found;
+        };
+        let Ok(candidates) = scan_ids(&logs, probes, pending, earliest) else {
+            // A timeout, busy reader or bad row may hide a second match.
+            // Never promote a partial scan to a unique session.
+            return found;
+        };
+        for (i, ids) in candidates.into_iter().enumerate() {
+            if ids.is_empty() || ids.len() > 64 {
+                continue;
+            }
+            let Some(cwd) = probes[i].cwd.to_str() else {
+                continue;
+            };
+            let mut candidate = None;
+            for id in ids.iter().filter_map(|id| normalize(id)) {
+                match saved.exists([id.as_str(), cwd]) {
+                    Ok(false) => continue,
+                    Ok(true) if candidate.as_ref().is_none_or(|prior| prior == &id) => {
+                        candidate = Some(id)
+                    }
+                    _ => {
+                        candidate = None;
+                        break;
+                    }
+                }
+            }
+            found[i] = candidate;
+        }
+        found
+    }
+}
+
+/// DISTINCT thread_id used the thread index, repeatedly walking even logs
+/// older than the CLI. Select the timestamp range once, then deduplicate only
+/// matching processes, bounding the per-tab set at 64 plus an overflow marker.
+fn scan_ids(
+    db: &Connection,
+    probes: &[Observation<'_>],
+    pending: HashMap<String, Vec<usize>>,
+    earliest: u64,
+) -> rusqlite::Result<Vec<HashSet<String>>> {
+    let mut candidates = vec![HashSet::new(); probes.len()];
+    let mut stmt = db.prepare(
+        "SELECT process_uuid, ts, ts_nanos, thread_id FROM logs
+         WHERE ts>=?1 AND thread_id IS NOT NULL AND process_uuid IS NOT NULL",
+    )?;
+    let mut rows = stmt.query([earliest])?;
+    while let Some(row) = rows.next()? {
+        let Ok(process) = row.get_ref(0)?.as_str() else {
+            continue;
+        };
+        let Some((prefix, suffix)) = process.split_once(':') else {
+            continue;
+        };
+        let Some((pid, _)) = suffix.split_once(':') else {
+            continue;
+        };
+        if !prefix.eq_ignore_ascii_case("pid") {
+            continue;
+        }
+        let Some(indices) = pending.get(pid) else {
+            continue;
+        };
+        let seconds = row.get::<_, u64>(1)?;
+        for &i in indices {
+            let ids = &mut candidates[i];
+            let [_, started, micros] = probes[i].process;
+            if ids.len() > 64
+                || seconds < started
+                || (seconds == started && row.get::<_, u64>(2)? < micros * 1000)
+            {
+                continue;
+            }
+            let id = row
+                .get_ref(3)?
+                .as_str()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if id.len() > 128 {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if !ids.contains(id) {
+                ids.insert(id.to_owned());
+            }
+        }
+    }
+    Ok(candidates)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
     const A: &str = "01234567-89ab-cdef-0123-456789abcdef";
     const B: &str = "11234567-89ab-cdef-0123-456789abcdef";
     #[test]
@@ -156,6 +271,84 @@ mod tests {
             assert_eq!(footer(&line), None);
         }
     }
+    #[test]
+    fn batch_isolates_reused_pids_ambiguous_ids_and_footer_mismatches() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History(dir.path().into());
+        let cwd = Path::new("/中文");
+        let state = Connection::open(dir.path().join("state_1.sqlite")).unwrap();
+        state
+            .execute_batch(
+                "CREATE TABLE threads(id TEXT PRIMARY KEY,cwd,archived,source,thread_source)",
+            )
+            .unwrap();
+        for id in [A, B] {
+            state
+                .execute(
+                    "INSERT INTO threads VALUES(?1,?2,0,'cli','user')",
+                    params![id, cwd.to_str()],
+                )
+                .unwrap();
+        }
+        let logs = Connection::open(dir.path().join("logs_1.sqlite")).unwrap();
+        logs.execute_batch(
+            "CREATE TABLE logs(ts,ts_nanos,process_uuid,thread_id);
+                            CREATE INDEX idx_logs_ts ON logs(ts DESC, ts_nanos DESC)",
+        )
+        .unwrap();
+        for (pid, nanos, id) in [
+            (7, 1000, A),
+            (7, 2000, B),
+            (7, 2001, B),
+            (70, 3000, A),
+            (71, 2000, B),
+            (72, 2000, A),
+        ] {
+            logs.execute(
+                "INSERT INTO logs VALUES(50, ?1, ?2, ?3)",
+                params![nanos, format!("pid:{pid}:test"), id],
+            )
+            .unwrap();
+        }
+        for n in 0..64 {
+            logs.execute(
+                "INSERT INTO logs VALUES(50, 3000, 'pid:72:x', ?1)",
+                [format!("bad-{n}")],
+            )
+            .unwrap();
+        }
+        let probe = |pid, micros, visible| Observation {
+            cwd,
+            process: [pid, 50, micros],
+            visible,
+        };
+        let probes = [
+            probe(7, 1, None),
+            probe(7, 2, None),
+            probe(7, 3, None),
+            probe(70, 1, None),
+            probe(71, 1, Some("unknown")),
+            probe(72, 1, None),
+            probe(7, 1, Some(A)),
+            probe(0, 1, None),
+        ];
+        let result = history.identify_batch(&probes, None);
+        assert_eq!(
+            result.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [None, Some(B), None, Some(A), None, None, Some(A), None]
+        );
+        assert_eq!(
+            history.identify_batch(&probes, Some(Instant::now())),
+            vec![None; probes.len()]
+        );
+        // A new log generation with a broken schema cannot keep a stale
+        // handle alive or interfere with an independently validated footer.
+        Connection::open(dir.path().join("logs_2.sqlite")).unwrap();
+        let result = history.identify_batch(&probes, None);
+        assert_eq!(result[1], None);
+        assert_eq!(result[6].as_deref(), Some(A));
+    }
+
     #[test]
     fn reject_stale_pid_ambiguous_thread_and_other_directory() {
         let dir = tempfile::tempdir().unwrap();

@@ -842,11 +842,11 @@ impl Workbench {
             let found = cx
                 .background_executor()
                 .spawn(async move {
-                    let history = workbench_services::codex::History::configured();
+                    let ids = session::identify_sessions(&pending, Duration::from_millis(500));
                     pending
                         .into_iter()
                         .filter_map(|job| {
-                            let session = job.identify(history.as_ref()?, None)?;
+                            let session = ids.get(&job.tab)?.clone();
                             Some((job, session))
                         })
                         .collect::<Vec<_>>()

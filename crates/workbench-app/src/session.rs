@@ -8,7 +8,7 @@ use std::{
     },
     thread,
 };
-use workbench_services::codex::History;
+use workbench_services::codex::{History, Observation};
 use workbench_services::files::{Baseline, recovery::Slot};
 use workbench_services::workspace::{BrowserState, Store, TerminalTab, ViewState};
 
@@ -29,18 +29,30 @@ impl SessionProbe {
                 .as_deref()
                 .is_none_or(|visible| visible == id)
     }
-    pub fn identify(&self, history: &History, deadline: Option<Instant>) -> Option<String> {
-        let id = history.identify_before(
-            &self.directory,
-            self.process,
-            self.footer.as_deref(),
-            deadline,
-        )?;
-        if self.footer.as_ref().is_some_and(|value| value != &id) {
-            return None;
-        }
-        Some(id)
-    }
+}
+
+/// Key by stable tab ids. Reordering between capture and delivery is normal.
+pub(super) fn identify_sessions(
+    probes: &[SessionProbe],
+    budget: Duration,
+) -> std::collections::HashMap<usize, String> {
+    let Some(history) = History::configured() else {
+        return Default::default();
+    };
+    let observations: Vec<_> = probes
+        .iter()
+        .map(|p| Observation {
+            cwd: &p.directory,
+            process: p.process,
+            visible: p.footer.as_deref(),
+        })
+        .collect();
+    let ids = history.identify_batch(&observations, Some(Instant::now() + budget));
+    probes
+        .iter()
+        .zip(ids)
+        .filter_map(|(p, id)| Some((p.tab, id?)))
+        .collect()
 }
 
 /// Apply a single observation batch after retired sessions have been
@@ -152,12 +164,9 @@ impl Destination {
         }
         if let Some((state, probes)) = &mut batch.browser
             && !probes.is_empty()
-            && let Some(history) = History::configured()
         {
-            let deadline = Instant::now() + Duration::from_millis(300);
-            update_saved_ids(&mut state.terminals, probes, |p| {
-                p.identify(&history, Some(deadline))
-            });
+            let ids = identify_sessions(probes, Duration::from_millis(300));
+            update_saved_ids(&mut state.terminals, probes, |p| ids.get(&p.tab).cloned());
         }
         if let Err(e) = self.store.save_session(
             &self.path,
