@@ -2640,9 +2640,18 @@ bool wb_macos_14_or_later(void){
     if(@available(macOS 14.0,*))return true;
     return false;
 }
-const char *wb_build(bool version){
-    NSString *key=version?@"CFBundleShortVersionString":@"CFBundleVersion";
-    return [NSBundle.mainBundle.infoDictionary[key] UTF8String];
+void wb_build(bool version,void *context,void (*receive)(void *,const uint8_t *,size_t)){
+    @autoreleasepool {
+        NSDictionary *info=NSBundle.mainBundle.infoDictionary;
+        NSString *value=info[version?@"CFBundleShortVersionString":@"CFBundleVersion"];
+        NSString *commit=info[@"BASICRCommit"];
+        if(!version && value.length && commit.length>=8){
+            value=[NSString stringWithFormat:@"%@ · %@%@",value,[commit substringToIndex:8],
+                [info[@"BASICRModified"] boolValue]?@"+":@""];
+        }
+        NSData *bytes=[value dataUsingEncoding:NSUTF8StringEncoding];
+        if(bytes.length)receive(context,bytes.bytes,bytes.length);
+    }
 }
 // A key equivalent can dispatch without opening Edit. Recheck the actual
 // responder at invocation, including changes since the menu was validated.

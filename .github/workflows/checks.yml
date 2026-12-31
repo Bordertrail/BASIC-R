@@ -1,0 +1,26 @@
+name: BASIC-R checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check formatting, versions, rollback and measurement tools
+        run: |
+          cargo fmt --all --check
+          for suite in bundle cleanup version release startup; do
+            python3 -B "scripts/test_$suite.py"
+          done
+      - name: Test workspace and services without a desktop session
+        run: |
+          cargo test --locked -p workbench-core -p workbench-services
+          cargo clippy --locked -p workbench-core -p workbench-services --all-targets -- -D warnings

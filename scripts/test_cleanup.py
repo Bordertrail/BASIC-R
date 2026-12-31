@@ -1,5 +1,6 @@
 """Retention tests only touch disposable data."""
 from pathlib import Path
+import plistlib
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -31,12 +32,35 @@ class Retention(unittest.TestCase):
         self.apps = self.root / "Applications"
         self.apps.mkdir()
 
-    def publish(self, version):
+    def publish(self, version, number=None):
         with tempfile.TemporaryDirectory(dir=self.root) as folder:
             stage = Path(folder)
-            build(stage / "root", version)
+            app = build(stage / "root", version)
+            number = str(number or (cleanup.FIRST + ord(version) - ord("a")))
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
+                CFBundleVersion=number, CFBundleShortVersionString=cleanup.PREFIX + number)))
+            (app / "Contents/Resources").mkdir()
+            (app / "Contents/Resources" / cleanup.NOTES).write_text(version)
             (stage / cleanup.PKG).write_text(version)
             return cleanup.publish(stage, self.dist, digest)
+
+    def test_number_is_from_bundle_and_collision_does_not_replace_anything(self):
+        original = self.publish("a", 217)
+        self.assertEqual(original.name, "release-217")
+        with self.assertRaises(FileExistsError):
+            self.publish("b", 217)
+        with self.assertRaises(ValueError):
+            self.publish("c", 216)
+        self.assertEqual((original / cleanup.NOTES).read_text(), "a")
+        self.assertEqual(digest(original / NAME), "a")
+        self.assertEqual((original / cleanup.PKG).read_text(), "a")
+
+    def test_local_edits_to_notes_are_preserved(self):
+        original = self.publish("a")
+        (original / cleanup.NOTES).write_text("annotated")
+        self.publish("b")
+        self.publish("c")
+        self.assertEqual((original / cleanup.NOTES).read_text(), "annotated")
 
     def test_release_pair_repeated_build_and_user_notes(self):
         first = self.publish("a")

@@ -2,6 +2,7 @@
 import argparse
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,9 +11,10 @@ import tarfile
 import tempfile
 
 from cleanup import locked, prune_sources
+import version
 
 ROOT = Path(__file__).resolve().parents[1]
-ENTRIES = (".gitignore", "Cargo.lock", "Cargo.toml", "LICENSE", "README.md", "crates", "docs",
+ENTRIES = (".github", ".gitignore", "Cargo.lock", "Cargo.toml", "LICENSE", "README.md", "crates", "docs",
            "native", "resources", "scripts", "vendor")
 
 
@@ -24,31 +26,48 @@ def inputs(root):
         for item in sorted(path.rglob("*")) if path.is_dir() else [path]:
             if item.is_symlink():
                 raise ValueError(f"Unexpected symlink {item}")
-            if "__pycache__" in item.parts or item.name == ".DS_Store" or item.suffix == ".pyc":
+            if ("__pycache__" in item.parts or item.name == ".DS_Store" or item.suffix in (".pyc", ".pyo")
+                    or item.name == ".env" or item.name.startswith(".env.")):
                 continue
             if item.is_file():
                 yield item
 
 
+def fingerprint(root):
+    digest = hashlib.sha256()
+    for item in inputs(root):
+        digest.update(item.relative_to(root).as_posix().encode() + b"\0")
+        digest.update(bytes([bool(item.stat().st_mode & 0o111)]))
+        digest.update(hashlib.sha256(item.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def archive(root, destination):
     destination.mkdir(exist_ok=True, parents=True)
-    files = list(inputs(root))
+    build = version.resolve(root)
+    files = [(path.relative_to(root).as_posix(), path) for path in inputs(root)]
     with tempfile.TemporaryDirectory(dir=destination) as directory:
+        snapshot = Path(directory) / version.ARCHIVE_INFO
+        snapshot.write_text(json.dumps(dict(build=json.loads(build.snapshot()), tree=fingerprint(root)),
+                                       sort_keys=True) + "\n")
+        files.append((snapshot.name, snapshot))
         output = Path(directory) / "source.tar.gz"
         with output.open("xb") as raw, gzip.GzipFile(filename="", mode="wb",
                  fileobj=raw, mtime=0) as gz, tarfile.open(fileobj=gz, mode="w|") as bundle:
-            for path in files:
-                entry = tarfile.TarInfo("RustWorkbench/" + path.relative_to(root).as_posix())
+            for name, path in files:
+                entry = tarfile.TarInfo("RustWorkbench/" + name)
                 entry.mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
                 entry.size = path.stat().st_size
                 with path.open("rb") as data:
                     bundle.addfile(entry, data)
         with tarfile.open(output, "r:gz") as bundle:
-            for member, path in zip(bundle, files, strict=True):
-                if (member.name != "RustWorkbench/" + path.relative_to(root).as_posix()
+            for member, (name, path) in zip(bundle, files, strict=True):
+                if (member.name != "RustWorkbench/" + name
                         or not member.isfile()
                         or bundle.extractfile(member).read() != path.read_bytes()):
                     raise ValueError(f"Archive verification failed for {path}")
+        if version.resolve(root) != build or fingerprint(root) != json.loads(snapshot.read_bytes())["tree"]:
+            raise ValueError("Sources changed during archive creation")
         digest = hashlib.sha256(output.read_bytes()).hexdigest()
         final = destination / f"BASIC-R-source-{digest[:12]}.tar.gz"
         with locked(destination):
@@ -74,6 +93,9 @@ def verify_build(root):
         with tarfile.open(source) as data:
             data.extractall(tmp, filter="data")
         project = tmp / "RustWorkbench"
+        build = version.resolve(root)
+        if version.resolve(project) != build:
+            raise ValueError("Incorrect source archive version")
         cache = root / ".cache"
         if (cache / "ghostty/.workbench-built").is_file():
             shutil.copytree(cache / "ghostty", project / ".cache/ghostty",
@@ -85,6 +107,7 @@ def verify_build(root):
         for key in ("CARGO_BUILD_BUILD_DIR", "WB_BUNDLE", "WB_ENGINE_PROBE"):
             env.pop(key, None)
         subprocess.run(["scripts/installer.sh"], cwd=project, env=env, check=True)
+        version.verify(project / "dist" / f"release-{build.number}" / "BASIC-R.app", build)
         print("Source archive build verified")
 
 

@@ -103,12 +103,14 @@ pkgbuild --root "$root" --component-plist "$stage/components.plist" \
     --identifier "$id.installer" --version "$version" \
     --install-location /Applications "$pkg"
 pkgutil --expand-full "$pkg" "$stage/expanded"
-python3 - "$stage/expanded" <<'PY'
+python3 - "$stage/expanded" "$version" <<'PY'
 import sys
 from pathlib import Path
 from xml.etree import ElementTree
 directory = Path(sys.argv[1])
 info = ElementTree.parse(directory / "PackageInfo").getroot()
+if info.get("version") != sys.argv[2]:
+    raise SystemExit("Package and app versions differ")
 if info.get("install-location") != "/Applications" or info.get("identifier") != "dev.rustworkbench.app.installer":
     raise SystemExit("Incorrect package destination")
 if {p.name for p in (directory / "Payload").iterdir()} != {"BASIC-R.app"}:

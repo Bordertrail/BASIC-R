@@ -9,12 +9,14 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
 import sys
 
 from bundle import NAME
+from version import FIRST, NOTES, PREFIX
 
 ROOT = Path(__file__).resolve().parents[1]
 STAMP = ".basic-r-complete"
@@ -75,6 +77,8 @@ def prune_apps(base, release, verify, apply, current=None):
         files = [app, folder / STAMP]
         if release:
             files.append(folder / PKG)
+            if len(record.split()) == 3:
+                files.append(folder / NOTES)
         if (app.is_symlink() or not app.is_dir()
                 or any(p.is_symlink() or not p.is_file() for p in files[1:])):
             continue
@@ -86,7 +90,7 @@ def prune_apps(base, release, verify, apply, current=None):
         except (ValueError, OSError, subprocess.CalledProcessError) as error:
             print(f"Preserving unverifiable backup {app}: {error}", file=sys.stderr)
             continue
-        if fields[0] != digest or (release and sha(files[-1]) != fields[1]):
+        if fields != [digest, *(sha(p) for p in files[2:])]:
             continue
         if digest != current and digest not in kept and len(kept) < 2:
             kept.add(digest)
@@ -107,25 +111,34 @@ def publish(stage, dist, verify):
         app, pkg = stage / "root" / NAME, stage / PKG
         digest = verify(app)
         checksum = sha(pkg)
-        records = completed(dist, r"release-[0-9]+")
-        if records:
-            _, last, record = records[0]
-            if (record.split()[:1] == [digest] and not (last / PKG).is_symlink()
-                    and not (last / NAME).is_symlink() and (last / NAME).is_dir()
-                    and (last / PKG).is_file() and record == f"{digest} {sha(last / PKG)}"
-                    and manifest(last / NAME) == manifest(app)):
-                # The package timestamp can differ between identical builds.
-                prune_apps(dist, True, verify, True)
-                return last
-        number = max((int(p.name[8:]) for p in dist.iterdir()
-                      if re.fullmatch(r"release-[0-9]+", p.name)), default=0) + 1
+        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+        number = info["CFBundleVersion"]
+        if (not re.fullmatch(r"[1-9][0-9]{0,3}", number) or int(number) < FIRST
+                or info.get("CFBundleShortVersionString") != PREFIX + number):
+            raise ValueError("Package build number does not match its version")
+        notes = app / "Contents/Resources" / NOTES
+        if notes.is_symlink() or not notes.is_file():
+            raise ValueError("Missing release notes")
+        notes_sha = sha(notes)
         dest = dist / f"release-{number}"
+        if dest.exists() or dest.is_symlink():
+            records = {p: record for _, p, record in completed(dist, r"release-[0-9]+")}
+            if (dest in records and not (dest / NAME).is_symlink() and (dest / NAME).is_dir()
+                    and all(not p.is_symlink() and p.is_file() for p in (dest / PKG, dest / NOTES))
+                    and records[dest] == f"{digest} {sha(dest / PKG)} {notes_sha}"
+                    and sha(dest / NOTES) == notes_sha and manifest(dest / NAME) == manifest(app)):
+                # The package timestamp can differ between identical builds.
+                return dest
+            raise FileExistsError(f"Refusing to replace {dest}. Check the release tag and bundle.")
+        if any(int(p.name[8:]) > int(number) for _, p, _ in completed(dist, r"release-[0-9]+")):
+            raise ValueError("Use an isolated build directory to package an older release")
         # Move the app and its verified pkg together on the same volume.
         output = stage / "verified"
         output.mkdir()
+        shutil.copyfile(notes, output / NOTES)
         app.rename(output / NAME)
         pkg.rename(output / PKG)
-        complete(output, f"{digest} {checksum}")
+        complete(output, f"{digest} {checksum} {notes_sha}")
         output.rename(dest)
         prune_apps(dist, True, verify, True)
         return dest
@@ -172,6 +185,7 @@ def main():
             parser.error("Unexpected installer stage")
         dest = publish(stage, dist, verify)
         print(dest / NAME)
+        print(dest / NOTES)
         print(sha(dest / PKG), dest / PKG)
         return
     if args.finish_run:

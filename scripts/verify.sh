@@ -46,6 +46,7 @@ xcrun clang -fobjc-arc -Wall -Werror -framework AppKit scripts/test_tooltip.m -o
 python3 scripts/config-matrix.py
 python3 -B scripts/test_bundle.py
 python3 -B scripts/test_cleanup.py
+python3 -B scripts/test_version.py
 python3 -B scripts/test_startup.py
 python3 -B scripts/test_release.py
 python3 -B scripts/test_cli.py

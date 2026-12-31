@@ -339,7 +339,11 @@ unsafe extern "C" {
         output: *mut c_void,
         receive: extern "C" fn(*mut c_void, *const c_char, bool),
     );
-    fn wb_build(version: bool) -> *const c_char;
+    fn wb_build(
+        version: bool,
+        context: *mut c_void,
+        receive: extern "C" fn(*mut c_void, *const u8, usize),
+    );
     fn wb_undo(redo: bool);
     fn wb_zoom(view: *mut c_void, delta: i8) -> bool;
     fn wb_start(config: *const c_char, fixture: bool) -> bool;
@@ -2583,12 +2587,9 @@ pub fn system_monospace() -> &'static str {
 }
 
 pub fn build_info(version: bool) -> Option<String> {
-    let ptr = unsafe { wb_build(version) };
-    (!ptr.is_null()).then(|| {
-        unsafe { CStr::from_ptr(ptr) }
-            .to_string_lossy()
-            .into_owned()
-    })
+    let mut value = None;
+    unsafe { wb_build(version, utf8_output(&mut value), receive_utf8) };
+    value
 }
 pub fn copy_icon_config(name: &str) -> bool {
     CString::new(format!("macos-icon = {name}")).is_ok_and(|s| unsafe { wb_copy(s.as_ptr()) })

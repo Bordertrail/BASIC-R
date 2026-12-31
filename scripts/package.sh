@@ -16,6 +16,8 @@ app=$(python3 scripts/bundle.py stage "$destination")
 stage=${app%/BASIC-R.app}
 [[ "${stage##*/}" == .basic-r-build-?* ]]
 trap 'rm -rf -- "$stage"' EXIT
+snapshot="$stage/version.json"
+python3 -B scripts/version.py freeze "$snapshot"
 scripts/engine.sh
 # Stage the executable and metadata from the same Cargo invocation, including
 # when a release or a measurement build uses its own CARGO_TARGET_DIR.
@@ -42,8 +44,8 @@ codesign --verify --strict "$app/Contents/MacOS/basic-r-rg"
 ditto "$metadata/Metadata.appintents" "$res/Metadata.appintents"
 plutil -lint resources/zh-Hans.lproj/Localizable.strings
 ditto resources/zh-Hans.lproj "$res/zh-Hans.lproj"
-cp resources/Info.plist "$app/Contents/"
-bash scripts/dock-tile.sh "$app/Contents/PlugIns/BASICRDockTile.plugin"
+python3 -B scripts/version.py app "$app" "$snapshot"
+bash scripts/dock-tile.sh "$app/Contents/PlugIns/BASICRDockTile.plugin" "$snapshot"
 bash scripts/sparkle.sh "$app"
 xmllint --noout --dtdvalid /System/Library/DTDs/sdef.dtd resources/BASIC-R.sdef
 cp resources/BASIC-R.sdef "$res/"
@@ -97,7 +99,9 @@ for key in CFBundleName CFBundleDisplayName CFBundleExecutable; do
     [[ "$(plutil -extract "$key" raw -o - "$app/Contents/Info.plist")" == BASIC-R ]]
 done
 [[ -x "$app/Contents/MacOS/BASIC-R" && -s "$res/BASIC-R.icns" && -s "$res/BASIC-R.sdef" ]]
+python3 -B scripts/version.py verify "$app" "$snapshot"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
+unlink "$snapshot"
 python3 scripts/bundle.py publish "$destination" "$app"
 trap - EXIT
