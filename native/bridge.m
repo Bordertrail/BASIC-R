@@ -1892,6 +1892,14 @@ void wb_search_count(void *ptr, intptr_t *counts){
     counts[1]=t.searchTotal;
 }
 #ifdef WB_FIXTURES
+bool wb_fixture_editor_draft(void *ptr){
+    WBSourceView *editor=wb_source(ptr);
+    if(!testing || !editor.editable || editor.hasMarkedText)return false;
+    const uint64_t before=editor.revision;
+    [editor insertText:@"崩溃前未保存的变更😀\ne\u0301\n" replacementRange:NSMakeRange(0,editor.string.length)];
+    [editor setSelectedRange:NSMakeRange(4,2)];
+    return editor.revision!=before;
+}
 bool wb_fixture_source_mark(void *ptr,bool begin){
     WBSourceView *editor=wb_source(ptr);
     if(!testing || !editor.window.keyWindow || !editor.editable)return false;

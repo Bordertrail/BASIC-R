@@ -1,0 +1,90 @@
+//! Coalesce editing bursts before crossing into AppKit for the complete text.
+//! Do not copy an IME marked range or write from the main thread.
+use super::*;
+use std::{sync::Arc, time::Instant};
+use workbench_services::files::recovery::Slot;
+
+#[derive(Default)]
+pub(super) struct Checkpoint {
+    slot: Option<Arc<Slot>>,
+    pending: Option<(Instant, Instant)>,
+}
+
+impl Workbench {
+    pub(crate) fn attach_recovered_edit(&mut self, slot: Arc<Slot>) {
+        self.editor.dirty = true;
+        self.editor.revision = self.source.revision();
+        self.editor.checkpoint.slot = Some(slot);
+        self.notice = tr("已恢复未保存的更改，原文件未改动。").into();
+    }
+
+    pub(crate) fn clear_edit_checkpoint(&mut self) {
+        let old = std::mem::take(&mut self.editor.checkpoint);
+        if let Some(slot) = old.slot {
+            self.session.checkpoint_edit(slot, None, None);
+        }
+    }
+
+    pub(crate) fn rebase_edit_checkpoint(&mut self) {
+        if self.unsaved() && !self.source.composing() && !self.editor.saving {
+            self.persist_edit(true);
+        } else if !self.unsaved() {
+            self.clear_edit_checkpoint();
+        }
+    }
+
+    fn persist_edit(&mut self, moved: bool) {
+        let Some(doc) = self
+            .browser
+            .document
+            .as_ref()
+            .filter(|d| d.viewer.is_none())
+        else {
+            return;
+        };
+        let state = &mut self.editor.checkpoint;
+        let Some(slot) = state
+            .slot
+            .as_ref()
+            .filter(|_| !moved)
+            .cloned()
+            .or_else(|| self.session.editor_slot(&doc.path))
+        else {
+            return;
+        };
+        let Some(text) = self.source.text() else {
+            self.notice = tr("无法读取编辑内容，未保存").into();
+            return;
+        };
+        let old = state.slot.replace(slot.clone());
+        self.session
+            .checkpoint_edit(slot, Some((doc.baseline(), text)), old.filter(|_| moved));
+        state.pending = None;
+    }
+
+    pub(super) fn poll_edit_checkpoint(&mut self, changed: bool) {
+        if self.editor.saving || self.editor.composing {
+            return;
+        }
+        if !self.editor.dirty {
+            if changed {
+                self.clear_edit_checkpoint();
+            }
+            return;
+        }
+        if self.session.settings.is_none() {
+            return;
+        }
+        let pending = &mut self.editor.checkpoint.pending;
+        if changed {
+            let now = Instant::now();
+            pending.get_or_insert((now, now)).1 = now;
+        }
+        if pending.is_some_and(|(first, last)| {
+            last.elapsed() >= Duration::from_millis(350)
+                || first.elapsed() >= Duration::from_secs(2)
+        }) {
+            self.persist_edit(false);
+        }
+    }
+}

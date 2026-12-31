@@ -238,6 +238,7 @@ impl Workbench {
                 let keep_source = !self.preview
                     && workbench_services::preview::Format::detect(&doc.path).is_some();
                 doc.path = next;
+                self.rebase_edit_checkpoint();
                 self.reset_document_preview(cx);
                 self.schedule_highlight(cx);
                 if !keep_source {
@@ -245,6 +246,7 @@ impl Workbench {
                 }
             } else {
                 self.reset_document_preview(cx);
+                self.clear_edit_checkpoint();
                 self.browser.document = None;
                 self.schedule_highlight(cx);
                 self.browser.external = None;

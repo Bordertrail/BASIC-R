@@ -1,4 +1,5 @@
 mod copy;
+mod recovery;
 mod review;
 use super::*;
 use workbench_core::navigation::Scope;
@@ -23,6 +24,7 @@ pub(super) enum Intent {
 
 #[derive(Default)]
 pub(super) struct Editor {
+    checkpoint: recovery::Checkpoint,
     pub dirty: bool,
     pub(super) composing: bool,
     pub caret: [usize; 2],
@@ -101,12 +103,14 @@ impl Workbench {
             cx.notify();
         }
         let revision = self.source.revision();
-        if self.editor.revision != revision {
+        let changed = self.editor.revision != revision;
+        if changed {
             self.editor.revision = revision;
             self.editor.dirty = self.unsaved();
             self.schedule_highlight(cx);
             cx.notify();
         }
+        self.poll_edit_checkpoint(changed);
     }
 
     pub(super) fn guard_edit(
@@ -126,6 +130,7 @@ impl Workbench {
             return true;
         }
         if !self.unsaved() {
+            self.clear_edit_checkpoint();
             return false;
         }
         if self.modal == Some(Modal::Unsaved) {
@@ -183,6 +188,7 @@ impl Workbench {
             && let Some(doc) = &self.browser.document
         {
             self.source.load(&doc.text);
+            self.clear_edit_checkpoint();
             self.editor = Editor::default();
         }
         if let Some(intent) = next {
@@ -214,6 +220,7 @@ impl Workbench {
             return;
         };
         if text == document.text {
+            self.clear_edit_checkpoint();
             if let Some(intent) = next {
                 self.resume(intent, false, w, cx);
             }
@@ -242,6 +249,9 @@ impl Workbench {
                         s.browser.external = None;
                         s.refresh_tree(cx);
                         s.editor.dirty = s.unsaved();
+                        if !s.editor.dirty {
+                            s.clear_edit_checkpoint();
+                        }
                         s.browser.error = None;
                         s.notice = tr("已保存").into();
                         if !s.editor.dirty

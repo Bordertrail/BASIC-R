@@ -16,6 +16,46 @@ use workbench_services::files::{self, Document, Row};
 use workbench_services::preview::Format;
 use workbench_services::search::Hit;
 
+struct Opened {
+    doc: Document,
+    recovered: Option<(std::sync::Arc<files::recovery::Slot>, String)>,
+    external: Option<Result<(), String>>,
+    damaged: bool,
+}
+
+impl Opened {
+    fn read(
+        root: &Path,
+        path: &Path,
+        slot: Option<std::sync::Arc<files::recovery::Slot>>,
+    ) -> std::io::Result<Self> {
+        let disk = Document::open_for_view(root, path);
+        let mut damaged = false;
+        if let Some(slot) = slot {
+            match slot.recover(&disk) {
+                Ok(Some(item)) => {
+                    return Ok(Self {
+                        doc: item.baseline,
+                        recovered: Some((slot, item.text)),
+                        external: item
+                            .conflict
+                            .then(|| disk.map(drop).map_err(|e| e.to_string())),
+                        damaged: false,
+                    });
+                }
+                Err(_) => damaged = true,
+                Ok(None) => {}
+            }
+        }
+        Ok(Self {
+            doc: disk?,
+            recovered: None,
+            external: None,
+            damaged,
+        })
+    }
+}
+
 // Carry the origin through background reads and the unsaved-changes prompt.
 // Only a terminal path explicitly locates and selects the file in the tree.
 #[derive(Clone)]
@@ -455,6 +495,7 @@ impl Workbench {
                 self.source.set_editable(!readonly);
                 self.source.load(&incoming.text);
                 self.source.restore_position(start, end, y);
+                self.clear_edit_checkpoint();
                 self.browser.document = Some(incoming);
                 if self.preview || readonly {
                     self.render_preview(cx);
@@ -886,13 +927,14 @@ impl Workbench {
         let id = self.browser.reading;
         self.browser.failure = None;
         let path = visit.path().to_owned();
+        let slot = self.session.editor_slot(&path);
         let direction = visit.direction();
         let root = self.session.root.clone();
         cx.spawn_in(w, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    Document::open_for_view(&root, &path).map_err(|e| (e.kind(), e.to_string()))
+                    Opened::read(&root, &path, slot).map_err(|e| (e.kind(), e.to_string()))
                 })
                 .await;
             crate::sheet::update_origin(&this, cx, |s, w, cx| {
@@ -901,7 +943,7 @@ impl Workbench {
                 }
                 let restoring = std::mem::take(&mut s.browser.restoring);
                 match result {
-                    Ok(doc) => {
+                    Ok(Opened { doc, recovered, external, damaged }) => {
                         if s.modal.is_some() && !restoring {
                             return;
                         }
@@ -933,16 +975,23 @@ impl Workbench {
                         }
                         // ProjectTextEditor leaves the first selection to AppKit unless
                         // the workspace supplies an explicit location to reveal.
-                        let initial = restoring && position.is_none() && visit.hit().is_none()
+                        let initial = recovered.is_none() && restoring && position.is_none() && visit.hit().is_none()
                             && Format::detect(&doc.path).is_none();
+                        let text = recovered.as_ref().map_or(doc.text.as_str(), |(_, text)| text);
+                        let hit = visit.hit().map(|hit| hit.selection(text));
                         if initial {
-                            s.source.load_initial_source(&doc.text);
+                            s.source.load_initial_source(text);
                         } else {
-                            s.source.load(&doc.text);
+                            s.source.load(text);
                         }
                         let readonly = doc.viewer.is_some();
                         s.source.set_editable(!readonly);
                         s.editor = Editor::default();
+                        if let Some((slot, _)) = recovered {
+                            s.attach_recovered_edit(slot);
+                        } else if damaged {
+                            s.notice = tr("无法读取编辑恢复记录，原件已保留。").into();
+                        }
                         if !initial {
                             let at = position.unwrap_or_default();
                             s.source.restore_position(at.start, at.end, at.scroll_y);
@@ -950,17 +999,15 @@ impl Workbench {
                         s.git_folder(doc.path.parent().unwrap_or(Path::new("")).into(), cx);
                         s.browser.document = Some(doc);
                         s.schedule_highlight(cx);
-                        if let Some(hit) = visit.hit().filter(|_| !readonly) {
-                            let (start, len) =
-                                hit.selection(&s.browser.document.as_ref().unwrap().text);
+                        if let Some((start, len)) = hit.filter(|_| !readonly) {
                             s.source.reveal(start, len);
-                        } else if readonly || position.is_none() {
+                        } else if readonly || position.is_none() && !s.editor.dirty {
                             if Format::detect(visit.path()).is_some() {
                                 s.ensure_web(w, cx);
                             }
                             s.render_preview(cx);
                         }
-                        s.browser.external = None;
+                        s.browser.external = external;
                         s.follow_document(&visit, true, cx);
                         s.browser.error = None;
                         s.remember_files();
@@ -1982,6 +2029,7 @@ impl Workbench {
     pub(super) fn check_files(&mut self, step: u32, w: &mut Window, cx: &mut Context<Self>) {
         let file = Path::new("源代码/例子.txt");
         if self.mode == Mode::RestoreFiles {
+            let draft = std::env::var("WB_DRAFT_RESTORE").ok();
             if step == 4 {
                 if self.tools.visible
                     && self.tools.tasks_visible
@@ -2006,6 +2054,42 @@ impl Workbench {
                     {
                         eprintln!("Tabs restored=true active=true");
                     }
+                }
+                if let Some(case) = draft.as_deref() {
+                    assert_eq!(
+                        self.source.text().as_deref(),
+                        Some("崩溃前未保存的变更😀\ne\u{301}\n")
+                    );
+                    assert!(self.editor.dirty && self.unsaved() && !self.preview);
+                    assert_eq!(self.browser.external.is_some(), case == "conflict");
+                    self.save_editor(None, w, cx);
+                } else {
+                    w.remove_window();
+                }
+            } else if step > 4
+                && let Some(case) = draft.as_deref()
+            {
+                assert!(step < 40);
+                if self.editor.saving {
+                    return;
+                }
+                if case == "conflict" {
+                    assert!(self.editor.dirty && self.browser.external.is_some());
+                    assert_eq!(
+                        self.source.text().as_deref(),
+                        Some("崩溃前未保存的变更😀\ne\u{301}\n")
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(self.session.root.join(file)).unwrap(),
+                        "外部修改"
+                    );
+                    assert!(self.guard_edit(Intent::Reload, w, cx));
+                    assert!(self.modal == Some(Modal::Unsaved));
+                    self.resolve_edit(false, w, cx);
+                    eprintln!("Draft recovered=true external=true refused=true discarded=true");
+                } else {
+                    assert!(!self.editor.dirty && !self.unsaved());
+                    eprintln!("Draft recovered=true external=false saved=true");
                 }
                 w.remove_window();
             }
@@ -2446,7 +2530,7 @@ impl Workbench {
                     .is_some_and(|doc| doc.path == file)
                     && !self.unsaved()
                 {
-                    self.source.load("崩溃前未保存的变更😀");
+                    assert!(self.source.fixture_editor_draft());
                     if self.unsaved() {
                         for shell in &self.shells {
                             let pid = shell.fixture_pid();

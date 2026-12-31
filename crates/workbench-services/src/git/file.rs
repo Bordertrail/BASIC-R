@@ -313,7 +313,7 @@ impl File {
 }
 
 impl FileDiff {
-    pub(super) fn from_bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
         // Git readers keep only one extra byte. It can be a continuation
         // byte, so decoding even that extra byte can invent a replacement
         // character at the cutoff. Discard only the incomplete final scalar.

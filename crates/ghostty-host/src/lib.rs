@@ -1990,6 +1990,13 @@ impl Pane {
         unsafe { wb_find_source(self.editor(), command as i32) }
     }
     #[cfg(debug_assertions)]
+    pub fn fixture_editor_draft(&self) -> bool {
+        unsafe extern "C" {
+            fn wb_fixture_editor_draft(ptr: *mut c_void) -> bool;
+        }
+        self.smoke && unsafe { wb_fixture_editor_draft(self.editor()) }
+    }
+    #[cfg(debug_assertions)]
     pub fn fixture_source_mark(&self, begin: bool) -> bool {
         unsafe extern "C" {
             fn wb_fixture_source_mark(ptr: *mut c_void, begin: bool) -> bool;

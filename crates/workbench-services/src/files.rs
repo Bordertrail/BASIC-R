@@ -9,6 +9,7 @@ use std::{
 };
 
 pub mod operations;
+pub mod recovery;
 mod save;
 pub use save::SaveRecovery;
 pub mod selection;
@@ -290,6 +291,10 @@ impl Document {
     }
 
     fn from_text(relative: &Path, metadata: fs::Metadata, bytes: FileBytes) -> io::Result<Self> {
+        Self::from_snapshot(relative, (metadata.dev(), metadata.ino()), bytes)
+    }
+
+    fn from_snapshot(relative: &Path, identity: (u64, u64), bytes: FileBytes) -> io::Result<Self> {
         let raw = decode_text(&bytes)?;
         let bom = raw.starts_with('\u{feff}');
         let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -304,7 +309,7 @@ impl Document {
         };
         Ok(Self {
             bytes: Arc::new(bytes),
-            identity: (metadata.dev(), metadata.ino()),
+            identity,
             utf16_len: if text.is_ascii() {
                 text.len()
             } else {
@@ -506,10 +511,10 @@ pub fn review(root: &Path, baseline: &Document, text: &str) -> io::Result<Review
     if !matches!(status.code(), Some(0 | 1)) {
         return Err(Error::other("Git 无法比较磁盘与编辑内容"));
     }
-    let truncated = bytes.len() > PREVIEW;
-    bytes.truncate(PREVIEW);
+    let crate::git::file::FileDiff { text, truncated } =
+        crate::git::file::FileDiff::from_bytes(&bytes);
     Ok(ReviewDiff {
-        text: String::from_utf8_lossy(&bytes).into_owned(),
+        text,
         changed,
         truncated,
     })

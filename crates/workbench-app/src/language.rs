@@ -1024,6 +1024,12 @@ fn english(label: &'static str) -> &'static str {
         "保存（按住 ⌥ 点击可另存副本）" => "Save (Option-click to save a copy)",
         "副本" => "copy",
         "正在保存，请稍候" => "Saving. Please wait.",
+        "已恢复未保存的更改，原文件未改动。" => {
+            "Unsaved edits recovered. The original file is unchanged."
+        }
+        "无法读取编辑恢复记录，原件已保留。" => {
+            "Unable to read the saved draft. The checkpoint was preserved."
+        }
         "请先完成输入法组词" => "Finish composing text first.",
         "无法读取编辑内容，未保存" => {
             "Cannot read the editor text. No changes were saved."

@@ -46,7 +46,7 @@ def check(mode, count, markers, *positional, **options):
         print(f"FAILED {failures[-1]}",flush=True)
         return False
 
-def _check(mode, count, markers, workspace=None, resume=False, splits=False, ordinary=False, quick=False, dock=False, inspector=False, diagnostics=False, services=False, documents=False, panel=None, automation=False, endpoint=None, intents=False, kitty=False, pickers=False, clip=False, crash=False, gitlists=False, startup=False, gitdraft=False, transfer=False, request=None, npm=None, child_launcher=False, fullscreen=False, styles=False, style_layout=False, restore_mode=None, managed=False, undo=False, readonly=False, drop=False, keys=False, typography=False, gitleave=False, editing=False, cli_recovery=False, manual_cli=False, cli_history=None, strip=False, tree=False, path_tree=None, drag_tree=False, outline=False, syntax=False, search=False, appearance=False, catalog=None, task_log=False, service_splits=False, history=False, reviewshots=False, project_exit=False, window_close=False, term_find=False, key_badge=False, scheme=False, surface_options=False, pixels=False, runtime=None, no_defaults=False, foreground=False, parent_sheet=None, position=None, viewer=False):
+def _check(mode, count, markers, workspace=None, resume=False, splits=False, ordinary=False, quick=False, dock=False, inspector=False, diagnostics=False, services=False, documents=False, panel=None, automation=False, endpoint=None, intents=False, kitty=False, pickers=False, clip=False, crash=False, gitlists=False, startup=False, gitdraft=False, transfer=False, request=None, npm=None, child_launcher=False, fullscreen=False, styles=False, style_layout=False, restore_mode=None, managed=False, undo=False, readonly=False, drop=False, keys=False, typography=False, gitleave=False, editing=False, cli_recovery=False, manual_cli=False, cli_history=None, strip=False, tree=False, path_tree=None, drag_tree=False, outline=False, syntax=False, search=False, appearance=False, catalog=None, task_log=False, service_splits=False, history=False, reviewshots=False, project_exit=False, window_close=False, term_find=False, key_badge=False, scheme=False, surface_options=False, pixels=False, runtime=None, no_defaults=False, foreground=False, parent_sheet=None, position=None, viewer=False, draft_restore=None):
     with tempfile.TemporaryDirectory(prefix="M0 中文路径 ") as temp, contextlib.ExitStack() as cleanup:
         root = Path(temp)
         project = (workspace or root) / "项目 01"
@@ -109,6 +109,10 @@ def _check(mode, count, markers, workspace=None, resume=False, splits=False, ord
                 env.pop("GHOSTTY_PROJECT_TOOLS")
             if request=="file":
                 env["GHOSTTY_PROJECT_FILE"]="源代码/例子.txt"
+        env.pop("WB_DRAFT_RESTORE", None)
+        if draft_restore:
+            assert mode=="--restore-files" and workspace and resume
+            env["WB_DRAFT_RESTORE"]=draft_restore
         env.pop("WB_CRASH_TEST",None)
         if crash:
             assert mode=="--files-check" and workspace and not resume
@@ -538,7 +542,10 @@ child.on('exit', (code) => process.exit(code ?? 1));
                         interrupt=(state_index.get("open_projects")==expected and state_index.get("recent")==expected
                                    and all(saved.get(p,{}).get("sidebar")==s and saved[p]["top"]==t
                                            for p,s,t in zip(expected,[.32,.35,.38],[.55,.60,.65])))
-                    if interrupt or crash and b"Crash fixture ready dirty=true" in (root / "run.log").read_bytes():
+                    if crash and b"Crash fixture ready dirty=true" in (root / "run.log").read_bytes():
+                        drafts = list((workspace/"state/editor-recovery").glob("*.draft"))
+                        interrupt = len(drafts)==1 and "崩溃前未保存的变更😀".encode() in drafts[0].read_bytes()
+                    if interrupt:
                         child.kill()
                         killed = True
                         child.wait()
@@ -1499,7 +1506,39 @@ if args.checkpoint or args.all:
 if args.crash or args.all:
     with tempfile.TemporaryDirectory(prefix="Workbench crash ") as directory:
         check("--files-check",3,["Files deferred=true resumed=true"],Path(directory),crash=True)
-        check("--restore-files",2,["Tools restored=true task=true passive=true","Tabs restored=true active=true","Files restarted=true expanded=true selection=true"],Path(directory),resume=True)
+        base = Path(directory)
+        draft, = (base / "state/editor-recovery").glob("*.draft")
+        record = draft.read_bytes()
+        source = base / "项目 01/源代码/例子.txt"
+        original = source.read_bytes()
+        if (draft.stat().st_mode & 0o777) != 0o600 or (draft.parent.stat().st_mode & 0o777) != 0o700:
+            raise SystemExit("Editor checkpoint permissions")
+        layout = {}
+        for name in ("workspaces.json", "workspaces.last-good.json"):
+            path = base / "state" / name
+            layout[path] = path.read_bytes()
+            if "崩溃前".encode() in layout[path]:
+                raise SystemExit("Editor text leaked into layout data")
+        restored = ["Tools restored=true task=true passive=true","Tabs restored=true active=true",
+                    "Files restarted=true expanded=true selection=true"]
+        source.write_text("外部修改")
+        check("--restore-files",2,restored+["Draft recovered=true external=true refused=true discarded=true"],
+              base,resume=True,draft_restore="conflict")
+        if source.read_text()!="外部修改" or draft.exists():
+            raise SystemExit("Conflict or discarded checkpoint survived incorrectly")
+        # Replay the exact crash snapshot. Discard + Reload in the first run
+        # can legitimately move the cursor and persist another layout.
+        for path, content in layout.items():
+            path.write_bytes(content)
+        source.write_bytes(original)
+        with draft.open("xb") as f:
+            draft.chmod(0o600)
+            f.write(record)
+        check("--restore-files",2,restored+["Draft recovered=true external=false saved=true"],
+              base,resume=True,draft_restore="save")
+        if draft.exists() or source.read_bytes()!="崩溃前未保存的变更😀\r\ne\u0301\r\n".encode("utf-8-sig"):
+            raise SystemExit("Draft cleanup, BOM or line endings")
+        print("Crash draft confirmed private=true conflict=true discard=true saved=true cleaned=true",flush=True)
     with tempfile.TemporaryDirectory(prefix="Workbench interrupted windows ") as directory:
         base=Path(directory)
         if check("--windows-check",8,["Catalog minimized=true selected=true reused=true parked_forgotten=true",

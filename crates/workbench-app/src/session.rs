@@ -9,6 +9,7 @@ use std::{
     thread,
 };
 use workbench_services::codex::History;
+use workbench_services::files::{Baseline, recovery::Slot};
 use workbench_services::workspace::{BrowserState, Store, TerminalTab, ViewState};
 
 pub(super) struct SessionProbe {
@@ -107,6 +108,27 @@ struct Pending {
     layout: Option<ViewState>,
     browser: Option<(BrowserState, Vec<SessionProbe>)>,
     opened: bool,
+    edits: Vec<Edit>,
+}
+
+struct Edit {
+    slot: Arc<Slot>,
+    content: Option<(Baseline, String)>,
+    retired: Vec<Arc<Slot>>,
+}
+
+impl Edit {
+    fn flush(self) -> io::Result<()> {
+        if let Some((original, text)) = self.content {
+            self.slot.write(&original, &text)?;
+        } else {
+            self.slot.clear()?;
+        }
+        for old in self.retired {
+            old.clear()?;
+        }
+        Ok(())
+    }
 }
 struct Destination {
     path: PathBuf,
@@ -120,6 +142,14 @@ impl Destination {
         let Some(mut batch) = self.pending.lock().unwrap().take() else {
             return;
         };
+        for edit in batch.edits {
+            if let Err(e) = edit.flush() {
+                let _ = self.errors.try_send(format!("编辑恢复记录未更新：{e}"));
+            }
+        }
+        if batch.layout.is_none() && batch.browser.is_none() && !batch.opened {
+            return;
+        }
         if let Some((state, probes)) = &mut batch.browser
             && !probes.is_empty()
             && let Some(history) = History::configured()
@@ -223,6 +253,37 @@ impl Drop for Writer {
 }
 
 impl Session {
+    pub fn editor_slot(&self, path: &std::path::Path) -> Option<Arc<Slot>> {
+        self.writer.as_ref()?;
+        Some(Arc::new(
+            self.settings.as_ref()?.editor_slot(&self.root, path).ok()?,
+        ))
+    }
+
+    pub fn checkpoint_edit(
+        &self,
+        slot: Arc<Slot>,
+        content: Option<(Baseline, String)>,
+        retired: Option<Arc<Slot>>,
+    ) {
+        if let Some(writer) = &self.writer {
+            writer.submit(move |batch| {
+                // A save, discard or another edit may race a queued write.
+                // Keep only the last request for this document, in order.
+                if let Some(old) = batch.edits.iter_mut().find(|e| Arc::ptr_eq(&e.slot, &slot)) {
+                    old.content = content;
+                    old.retired.extend(retired);
+                } else {
+                    batch.edits.push(Edit {
+                        slot,
+                        content,
+                        retired: retired.into_iter().collect(),
+                    });
+                }
+            });
+        }
+    }
+
     pub fn open(
         explicit: Option<PathBuf>,
         fallback: PathBuf,
