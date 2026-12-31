@@ -310,8 +310,11 @@ static bool wbCheckSearchBitmap(NSBitmapImageRep *bitmap,CGFloat scale,NSString 
     BOOL blank=error || [name isEqual:@"empty"] || [name isEqual:@"none"];
     BOOL second=[@[@"selected",@"case",@"regex"] containsObject:name];
     BOOL removed=[name isEqual:@"removed-line"];
+    // The query and scope rows are 37 and 30 points high. Inspect above
+    // the first row too, so a clipped or shifted selection cannot pass.
+    const NSInteger rowTop=104, textStride=46, recentHeader=17;
     NSInteger first=-1,last=-1;
-    for(NSInteger y=109;y<(removed?262:230);y++){
+    for(NSInteger y=rowTop-10;y<(removed?262:230);y++){
         NSColor *c=[[bitmap colorAtX:floor(5*scale) y:floor(y*scale)] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
         if(c.greenComponent>.60){
             if(first<0)first=y;
@@ -321,7 +324,7 @@ static bool wbCheckSearchBitmap(NSBitmapImageRep *bitmap,CGFloat scale,NSString 
     NSInteger buttons=wbSearchInk(bitmap,scale,NSMakeRect(925,40,106,27),NO);
     NSInteger title=wbSearchInk(bitmap,scale,NSMakeRect(8,113,167,42),error);
     NSInteger preview=wbSearchInk(bitmap,scale,NSMakeRect(13,437,164,63),NO);
-    NSInteger start=removed?208:(second?162:([name isEqual:@"recent"]?133:117));
+    NSInteger start=rowTop+(removed?2*textStride:(second?textStride:([name isEqual:@"recent"]?recentHeader:0)));
     NSInteger height=files && ![name isEqual:@"folder"]?26:45;
     BOOL selection=blank ? first<0 : labs(first-start)<=3 && labs(last-first+1-height)<=2;
     BOOL valid=selection && (files?buttons==0:buttons>60) && title>12 && (files||blank?preview==0:preview>60);
@@ -331,9 +334,6 @@ static bool wbCheckSearchBitmap(NSBitmapImageRep *bitmap,CGFloat scale,NSString 
     fprintf(stderr,"Search pixels %s valid=%d line=%ld..%ld buttons=%ld title=%ld preview=%ld\n",label.UTF8String,valid,(long)first,(long)last,(long)buttons,(long)title,(long)preview);
     return valid;
 }
-// Check the composited sheet color independently of the saved preference.
-// The screen's color profile can shift the RGB values. The three expected
-// colors differ in both their blue-green and green-red channel separations.
 // The background sheet and GPUI scene can be up to date while the terminal
 // still presents a previous Metal frame. Sample inside the actual pane.
 static bool wbCheckPaneBitmap(NSBitmapImageRep *bitmap,CGFloat scale,NSString *label,NSRect pane,NSColorSpace *display) {
@@ -368,12 +368,17 @@ static bool wbCheckAppearanceBitmap(NSBitmapImageRep *bitmap,CGFloat scale,NSStr
     BOOL custom=[label isEqual:@"bg-invalid"] || [label isEqual:@"bg-color"];
     CGFloat width=bitmap.pixelsWide/scale,height=bitmap.pixelsHigh/scale;
     if(width<225 || height<95)return false;
-    NSColor *color=[[bitmap colorAtX:floor(10*scale) y:floor(25*scale)] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    // The sheet has a fixed system fill. Read the 12-point picker swatch
+    // or the native color well, including the preview before Apply. A bad
+    // hex value must leave the last valid color in the well.
+    NSColor *color=[[bitmap colorAtX:floor((custom?102:96)*scale) y:floor(32*scale)] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
     NSInteger r=lround(color.redComponent*255),g=lround(color.greenComponent*255),b=lround(color.blueComponent*255);
+    // Test channel separations so a display profile shift is tolerated.
+    BOOL teal=[label isEqual:@"bg-color"] || [label isEqual:@"bg-saved"];
     BOOL style=[label isEqual:@"bg-initial"] ? (g>=r && g-r<=6 && b-g>=3 && b-g<=12)
-        : [label isEqual:@"bg-saved"] ? (g-r>=18 && b>=g)
+        : teal ? (g-r>=18 && b>=g)
         : (g-r>=6 && g-r<=17 && b-g>=13 && b-g<=26);
-    BOOL valid=color && style && (custom ? width>=300 && height>=130 : width<270 && height<130);
+    BOOL valid=color && style && fabs(width-(custom?310:240))<=3 && fabs(height-(custom?133:102))<=3;
     fprintf(stderr,"Background pixels %s valid=%d color=%02lx%02lx%02lx\n",label.UTF8String,valid,(long)r,(long)g,(long)b);
     return valid;
 }
