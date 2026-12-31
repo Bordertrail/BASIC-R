@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import archive_source
 import bundle
+import check_git_navigation
 import cleanup
 import install_local
 import scratch
@@ -173,8 +174,17 @@ class Retention(unittest.TestCase):
                 archive_source.verify_build(self.root)
         self.assertFalse(list((self.root / "target").iterdir()))
 
+    def test_git_navigation_fixture_is_removed_even_when_child_fails(self):
+        with patch("builtins.print"):
+            check_git_navigation.run_check(self.root, "/usr/bin/true", "fixture")
+            self.assertFalse(list((self.root / "target").iterdir()))
+            with self.assertRaises(subprocess.CalledProcessError):
+                check_git_navigation.run_check(self.root, "/usr/bin/false", "fixture")
+            self.assertFalse(list((self.root / "target").iterdir()))
+
     def test_abandoned_stages_only_after_last_holder_exits(self):
         for path in ("target/installer.ABc678", "target/checks-ABC123", "target/from-archive-xy1234_a",
+                     "target/git-navigation-abcd1234", "target/tile-host.HiJ123", "target/pasteboard.123456",
                      "target/engine-qa-11223344", ".cache/engine.A1B2C3", "dist/.basic-r-build-abc123_x",
                      "dist/release/.basic-r-build-abcdef12", "target/metrics/.basic-r-build-abcdef12",
                      "target/engineQA/.basic-r-build-abcdef12", "dist/sources/.basic-r-source-xy1234_a"):

@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import scratch
 from check_release import ROOT, check_window_log
 from install_local import APPLICATIONS, NAME, binary_path, verify
 
@@ -69,21 +70,29 @@ def main():
     if subprocess.run(["/usr/bin/pgrep", "-x", NAME.removesuffix(".app")],
                       stdout=subprocess.DEVNULL).returncode != 1:
         raise SystemExit("Close BASIC-R before starting the isolated desktop check")
-    target = ROOT / "target"
+    run_check(ROOT, binary_path(app), digest)
+
+
+def run_check(root, binary, digest):
+    target = root / "target"
     target.mkdir(exist_ok=True)
-    home = Path(tempfile.mkdtemp(prefix="git-navigation-", dir=target))
+    with tempfile.TemporaryDirectory(prefix="git-navigation-", dir=target) as tmp, \
+            scratch.active(root, Path(tmp)) as lease:
+        inspect_workspace(Path(tmp), binary, digest, lease)
+
+
+def inspect_workspace(home, binary, digest, lease):
     project, env, snapshot = fixture(home)
     before = snapshot()
     print(f"Isolated Git workspace {project}\nBASIC-R SHA-256 {digest}", flush=True)
     with (home / "app.log").open("wb") as log:
-        subprocess.run([binary_path(app), project], cwd=home, env=env,
+        subprocess.run([binary, project], cwd=home, env=env, pass_fds=(lease,),
                        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, check=True)
     if before != snapshot():
         raise RuntimeError("Git HEAD, refs, index, status or worktree changed")
     check_window_log((home / "app.log").read_bytes())
     result = (f"{digest}\nHEAD, refs, index, status and files unchanged. "
               "No stale window errors. UI observations must be recorded separately.")
-    (home / "integrity.log").write_text(result + "\n")
     print(result)
 
 

@@ -10,6 +10,7 @@ import uuid
 root = Path(__file__).resolve().parents[1]
 token = uuid.uuid4().hex
 scheme = "wblinktest" + token
+(root / "target").mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="wb-links-", dir=root / "target") as d:
     base = Path(d)
     sender = base / "sender"
