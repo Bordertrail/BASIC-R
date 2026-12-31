@@ -1590,14 +1590,19 @@ impl Workbench {
         let project = projects::name(&self.session.root);
         let Some(doc) = &self.browser.document else {
             let recent = self.browser.navigation.recent();
+            // The empty editor uses the interface font's native line box.
+            // Inheriting the workbench's taller line pushes every row down.
+            let line = px(ghostty_host::workspace_line_height(false));
             let card = div()
                 .flex()
                 .flex_col()
+                .line_height(line)
                 .gap(px(12.))
                 .w_full()
                 .max_w(px(430.))
                 .child(nav(div()
                     .flex()
+                    .h(line)
                     .gap(px(9.))
                     .items_center()
                     .child(chrome::icon("folder", 0x0a84ff, 13))
@@ -1617,12 +1622,15 @@ impl Workbench {
                         .p(px(10.))
                         .rounded(px(7.))
                         .cursor_pointer()
-                        .bg(rgba(if chrome::dark() {
-                            0xffffff12
-                        } else {
-                            0x00000012
-                        }))
-                        .child(chrome::icon("magnifyingglass", chrome::muted(), 13))
+                        .bg(theme::foreground(INK).opacity(0.07))
+                        .child(
+                            chrome::icon(
+                                "magnifyingglass",
+                                u32::from(theme::foreground(INK)) >> 8,
+                                interface_size,
+                            )
+                            .size(line),
+                        )
                         .child(div().flex_1().child(crate::tr("搜索项目")))
                         .child(
                             fonts::caption(div(), cx)
