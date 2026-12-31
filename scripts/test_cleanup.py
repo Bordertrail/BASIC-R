@@ -286,12 +286,64 @@ class Retention(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertTrue(second.exists() and third.exists())
 
-    def development_app(self, path):
+    def stage_development_app(self, path, version="test"):
         stage = bundle.stage(path)
-        build(stage.parent, "test")
+        build(stage.parent, version)
         (stage / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
             CFBundleIdentifier=bundle.IDENTIFIER, CFBundleExecutable="BASIC-R")))
-        return cleanup.publish_bundle(self.root, path, stage)
+        return stage
+
+    def development_app(self, path):
+        return cleanup.publish_bundle(self.root, path, self.stage_development_app(path))
+
+    def test_development_swap_interruption_allows_only_the_two_registered_digests(self):
+        for failed_at, path in zip(("before", "after", "modified"), cleanup.development_outputs(self.root)):
+            with self.subTest(failed_at=failed_at):
+                old = self.development_app(path)
+                stage = self.stage_development_app(path, "next")
+                with scratch.active(self.root, stage.parent):
+                    if failed_at == "before":
+                        with patch.object(bundle.ctypes, "CDLL") as libc:
+                            libc.return_value.renamex_np.return_value = -1
+                            with self.assertRaises(OSError):
+                                cleanup.publish_bundle(self.root, path, stage)
+                        self.assertEqual(digest(old), "test")
+                    else:
+                        remove = bundle.shutil.rmtree
+
+                        def stop_at_old_copy(folder, *args, **kwargs):
+                            if folder == stage:
+                                raise InterruptedError("Interrupted while removing old app")
+                            return remove(folder, *args, **kwargs)
+
+                        with patch.object(bundle.shutil, "rmtree", side_effect=stop_at_old_copy), \
+                                self.assertRaises(InterruptedError):
+                            cleanup.publish_bundle(self.root, path, stage)
+                        self.assertEqual(digest(path), "next")
+                        self.assertEqual(digest(stage), "test")
+                    scratch.prune(self.root, True)
+                    self.assertTrue(stage.is_dir())
+                scratch.prune(self.root, True)
+                self.assertFalse(stage.parent.exists())
+                if failed_at == "modified":
+                    (path / "note").write_text("manual")
+                    cleanup.prune_intermediates(self.root, True)
+                    self.assertEqual((path / "note").read_text(), "manual")
+                    with self.assertRaisesRegex(ValueError, "modified"):
+                        self.development_app(path)
+                else:
+                    self.assertEqual(self.development_app(path), path)
+                    self.assertEqual((path.parent / cleanup.TRANSIENT).stat().st_size, 72)
+
+    def test_packaging_shell_holds_the_stage_through_publication(self):
+        path = self.dist / NAME
+        stage = self.stage_development_app(path)
+        with scratch.active(self.root, stage.parent):
+            self.assertEqual(cleanup.publish_bundle(self.root, path, stage), path)
+            self.assertTrue((stage.parent / scratch.MARK).exists())
+        scratch.prune(self.root, True)
+        self.assertFalse(stage.parent.exists())
+        self.assertEqual(digest(path), "test")
 
     def test_cleanup_standalone_archives_and_registered_development_builds(self):
         builds = [self.development_app(p) for p in cleanup.development_outputs(self.root)]

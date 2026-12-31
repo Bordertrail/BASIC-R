@@ -221,28 +221,42 @@ def publish_bundle(root, raw, built):
         return publish(raw, built)
     marker = app.parent / TRANSIENT
     with locked(root / "dist"):
-        previous = registered_digest(marker)
+        previous = registered_digests(marker)
         if marker.is_symlink() or (marker.exists() and not previous):
             raise ValueError(f"Unrecognized build marker: {marker}")
+        current = None
         if app.exists():
             if in_use(app):
                 raise RuntimeError(f"Build still in use: {app}")
-            if previous and previous != bundle_digest(app):
+            current = bundle_digest(app) if previous else None
+            if previous and current not in previous:
                 raise ValueError(f"Preserving locally modified build: {app}")
-        result = publish(raw, built)
-        # Missing or mismatched markers always prevent automated removal.
-        with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
-            record = Path(tmp) / TRANSIENT
-            record.write_text("bundle " + bundle_digest(result) + "\n", encoding="ascii")
-            record.replace(marker)
+        incoming = bundle_digest(built)
+
+        def record(*digests):
+            with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
+                pending = Path(tmp) / TRANSIENT
+                pending.write_text("bundle " + " ".join(digests) + "\n", encoding="ascii")
+                pending.replace(marker)
+
+        # Termination on either side of renamex_np must leave a recognizable
+        # output. Never extend that protection to an unregistered old app.
+        def prepare():
+            if current and current != incoming:
+                record(current, incoming)
+            elif not app.exists():
+                record(incoming)
+
+        result = publish(raw, built, before_swap=prepare)
+        record(incoming)
         return result
 
 
-def registered_digest(marker):
-    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size != 72:
+def registered_digests(marker):
+    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size not in (72, 137):
         return None
-    match = re.fullmatch(rb"bundle ([0-9a-f]{64})\n", marker.read_bytes())
-    return match[1].decode("ascii") if match else None
+    match = re.fullmatch(rb"bundle ([0-9a-f]{64}(?: [0-9a-f]{64})?)\n", marker.read_bytes())
+    return match[1].decode("ascii").split() if match else None
 
 
 def in_use(app):
@@ -257,11 +271,11 @@ def prune_development(root, apply):
         if not app.is_dir() or app.resolve() != app or (app.parent / STAMP).exists():
             continue
         marker = app.parent / TRANSIENT
-        digest = registered_digest(marker)
-        if not digest:
+        digests = registered_digests(marker)
+        if not digests:
             continue
         try:
-            if digest != bundle_digest(app) or in_use(app):
+            if bundle_digest(app) not in digests or in_use(app):
                 continue
         except (OSError, ValueError) as error:
             print(f"Preserving unverified build {app}: {error}", file=sys.stderr)

@@ -9,6 +9,8 @@ import shutil
 import sys
 import tempfile
 
+import scratch
+
 NAME = "BASIC-R.app"
 IDENTIFIER = "dev.rustworkbench.app"
 
@@ -72,7 +74,7 @@ def stage(raw):
     return Path(tempfile.mkdtemp(prefix=".basic-r-build-", dir=output.parent)) / NAME
 
 
-def publish(raw, built):
+def publish(raw, built, before_swap=None):
     output = destination(raw)
     if (built.parent.parent != output.parent or built.name != NAME or
             not built.parent.name.startswith(".basic-r-build-") or built.parent.is_symlink()):
@@ -85,6 +87,8 @@ def publish(raw, built):
     previous = output.exists()
     if previous:
         check_identity(output)
+    if before_swap:
+        before_swap()
     swap, exclusive = 2, 4
     if rename(os.fsencode(built), os.fsencode(output), swap if previous else exclusive):
         code = ctypes.get_errno()
@@ -93,7 +97,10 @@ def publish(raw, built):
         # Only the verified app displaced by this swap is disposable.
         check_identity(built)
         shutil.rmtree(built)
-    built.parent.rmdir()
+    # A packaging shell keeps its lease until the old bundle and the
+    # publication metadata are both settled. Its EXIT trap owns the stage.
+    if not (built.parent / scratch.MARK).exists():
+        built.parent.rmdir()
     return output
 
 

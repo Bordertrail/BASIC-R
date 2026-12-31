@@ -19,8 +19,8 @@ fi
 export WB_BUNDLE="${WB_BUNDLE:-$run/helpers/BASIC-R.app}"
 finish_checks() {
     rm -rf -- "$run/helpers"
-    unlink "$run/.basic-r-work"
     python3 -B scripts/cleanup.py --finish-run "$run"
+    rm -f -- "$run/.basic-r-work"
 }
 trap finish_checks EXIT
 exec > >(tee "$run/verify.log") 2>&1

@@ -125,6 +125,6 @@ fi
 if [[ "${BASIC_R_BUILD_ROOT:-}" == "$stage/inputs" ]]; then
     rm -rf -- "$stage/inputs"
 fi
-unlink "$stage/.basic-r-work"
+# The stage retains its lease across the swap and is removed by the EXIT
+# trap. After a hard stop the next build can reclaim the displaced copy.
 python3 scripts/bundle.py publish "$destination" "$app"
-trap - EXIT
