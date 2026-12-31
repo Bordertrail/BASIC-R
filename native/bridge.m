@@ -609,6 +609,12 @@ static void wbWatchDisplay(NSWindow *window);
 // AppKit itself sends the event to the first responder. Never relay text,
 // keyDown or keyUp, including while the user is editing a document or sheet.
 static NSHashTable<WBTerminal *> *wbTerminalViews;
+#ifdef WB_FIXTURES
+// Only the workspace benchmark starts these weak registries. Unlike
+// wbTerminalViews, they observe object lifetime even after detachment.
+static NSHashTable *wbBenchWindows, *wbBenchTerminals, *wbBenchPreviews;
+static NSHashTable *wbBenchViews, *wbBenchLayers;
+#endif
 static void wbRelayFlags(NSEvent *event){
     if(event.type!=NSEventTypeFlagsChanged)return;
     NSWindow *w=event.window?:NSApp.keyWindow;
@@ -744,6 +750,9 @@ void *wb_web(void) {
     WBPreview *handler=[WBPreview new];
     [cfg setURLSchemeHandler:handler forURLScheme:@"wb-preview"];
     WKWebView *web=[[WKWebView alloc] initWithFrame:NSMakeRect(0,0,640,360) configuration:cfg];
+#ifdef WB_FIXTURES
+    [wbBenchPreviews addObject:web];
+#endif
     web.navigationDelegate=handler;
     web.underPageBackgroundColor=[NSColor colorWithSRGBRed:.10 green:.11 blue:.14 alpha:1];
     return (__bridge_retained void *)web;
@@ -1354,10 +1363,36 @@ bool wb_zoom(void *ptr,int8_t delta){
 
 #ifdef WB_FIXTURES
 #include <mach/mach.h>
-uint64_t wb_memory_sample(void){
+uint64_t wb_memory_sample(size_t live[5]){
     task_vm_info_data_t info = {0};
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (!testing || task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&info,&count)!=KERN_SUCCESS) return 0;
+    if (!testing || !NSThread.isMainThread ||
+        task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&info,&count)!=KERN_SUCCESS) return 0;
+    if(!wbBenchWindows) {
+        wbBenchWindows=[NSHashTable weakObjectsHashTable];
+        wbBenchTerminals=[NSHashTable weakObjectsHashTable];
+        wbBenchPreviews=[NSHashTable weakObjectsHashTable];
+        wbBenchViews=[NSHashTable weakObjectsHashTable];
+        wbBenchLayers=[NSHashTable weakObjectsHashTable];
+    }
+    // The weak table's count can include zeroed entries. Drop the temporary
+    // strong references before returning to the run loop.
+    @autoreleasepool {
+        // A detached GPUIView can retain the renderer even after NSWindow
+        // closes. Observe its backing layer separately from IOSurface memory.
+        for(NSWindow *window in wbBenchWindows.allObjects){
+            for(NSView *view in window.contentView.subviews){
+                if(![view isKindOfClass:NSClassFromString(@"GPUIView")])continue;
+                [wbBenchViews addObject:view];
+                if(view.layer)[wbBenchLayers addObject:view.layer];
+            }
+        }
+        live[0]=wbBenchWindows.allObjects.count;
+        live[1]=wbBenchTerminals.allObjects.count;
+        live[2]=wbBenchPreviews.allObjects.count;
+        live[3]=wbBenchViews.allObjects.count;
+        live[4]=wbBenchLayers.allObjects.count;
+    }
     return info.phys_footprint;
 }
 bool wb_markdown_rendered(void *ptr){

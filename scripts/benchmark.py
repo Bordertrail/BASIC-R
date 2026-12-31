@@ -12,9 +12,13 @@ from window_session import window_session
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cycles", type=int, default=1, help="repeat all nine stages in the same GUI process (1–50)")
-cycles = parser.parse_args().cycles
+parser.add_argument("--settle", type=int, default=0, help="observe native views after the last close for 0–180 seconds")
+args = parser.parse_args()
+cycles = args.cycles
 if not 1 <= cycles <= 50:
     parser.error("cycles must be between 1 and 50")
+if not 0 <= args.settle <= 180:
+    parser.error("settle must be between 0 and 180")
 app = Path(os.environ.get("WB_BUNDLE", "dist/BASIC-R.app")).resolve()
 exe = app / "Contents/MacOS/BASIC-R"
 expected = [
@@ -32,9 +36,10 @@ with window_session(exe), tempfile.TemporaryDirectory(prefix="Workbench benchmar
                GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
                GIT_TERMINAL_PROMPT="0", WB_TEST_STATE=str(home / "workbench"))
     env["WB_BENCH_CYCLES"] = str(cycles)
+    env["WB_BENCH_SETTLE"] = str(args.settle)
     start = time.monotonic()
     result = subprocess.run([exe, "--workspace-benchmark", directory], env=env,
-                            cwd=directory, text=True, timeout=60*cycles,
+                            cwd=directory, text=True, timeout=60*cycles + args.settle,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     duration = time.monotonic()-start
     print(result.stdout, end="")
@@ -49,6 +54,23 @@ with window_session(exe), tempfile.TemporaryDirectory(prefix="Workbench benchmar
         raise SystemExit("Unexpected workspace scenarios or window counts")
     if any(float(mib) <= 0 for _, mib, _, _ in rows):
         raise SystemExit("Invalid footprint")
+    counts = r" windows=(\d+) terminals=(\d+) previews=(\d+) views=(\d+) layers=(\d+)$"
+    live = re.findall(r"^workspace-live ([a-z-]+)" + counts, result.stdout, re.MULTILINE)
+    if [r[0] for r in live] != [r[0] for r in rows]:
+        raise SystemExit("Missing native object samples")
+    for (_, windows, terminals, previews, views, layers), (stage, visible) in zip(live, expected*cycles):
+        if (min(map(int, (windows, terminals, views, layers))) < visible
+                or (stage == "markdown" and not int(previews))):
+            raise SystemExit(f"Native objects not observed during {stage}")
+    if args.settle:
+        settled = re.findall(
+            r"^workspace-settle (\d+)s ([\d.]+) MiB" + counts,
+            result.stdout, re.MULTILINE)
+        times = sorted({1, *range(5, args.settle + 1, 5), args.settle})
+        if [int(r[0]) for r in settled] != times or any(float(r[1]) <= 0 for r in settled):
+            raise SystemExit("Missing post-close memory samples")
+        if any(map(int, settled[-1][2:])):
+            raise SystemExit(f"Native objects still alive after {args.settle}s: {settled[-1][2:]}")
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     print(f"Process tree CPU seconds {usage.ru_utime+usage.ru_stime:.2f}, elapsed {duration:.2f} s")
     for index,(name,_) in enumerate(expected):
@@ -58,6 +80,9 @@ with window_session(exe), tempfile.TemporaryDirectory(prefix="Workbench benchmar
         print(f"Stage {name} median={statistics.median(footprints):.2f} MiB "
               f"last-first={footprints[-1]-footprints[0]:+.2f} MiB "
               f"median={statistics.median(latencies):.2f} ms")
-    if "Workspace benchmark complete" not in result.stdout or not re.search(
-            r"M0 created=([1-9]\d*) released=\1 remaining=0", result.stdout):
+    # One initial workspace and two independently restored workspaces.
+    surfaces = 3 * cycles
+    if ("Workspace benchmark complete" not in result.stdout
+            or result.stdout.splitlines().count(
+                f"M0 created={surfaces} released={surfaces} remaining=0") != 1):
         raise SystemExit("Workspace benchmark incomplete or surfaces still live")

@@ -55,6 +55,12 @@
     [super viewDidMoveToWindow];
     self.dropProcess=0;
     if(testing && self.window)self.fixtureWindow=self.window;
+#ifdef WB_FIXTURES
+    if(wbBenchWindows && self.window){
+        [wbBenchWindows addObject:self.window];
+        [wbBenchTerminals addObject:self];
+    }
+#endif
     wbWatchDisplay(self.window);
     if(self.window)[wbTerminalViews addObject:self];
     else [wbTerminalViews removeObject:self];

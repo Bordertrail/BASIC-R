@@ -48,8 +48,9 @@ async fn sample(
     let elapsed = start.map_or(0., |s| s.elapsed().as_secs_f64() * 1000.);
     pause(cx, 800).await;
     let mut samples = [0; 5];
+    let mut live = [0; 5];
     for value in &mut samples {
-        *value = ghostty_host::footprint();
+        (*value, live) = ghostty_host::workspace_footprint();
         pause(cx, 120).await;
     }
     let windows = cx.update(|cx| projects::windows(cx).len());
@@ -60,6 +61,10 @@ async fn sample(
     eprintln!(
         "workspace-performance {label} {:.2} MiB {elapsed:.2} ms windows={windows}",
         samples[2] as f64 / 1048576.
+    );
+    let [native, terminals, previews, views, layers] = live;
+    eprintln!(
+        "workspace-live {label} windows={native} terminals={terminals} previews={previews} views={views} layers={layers}"
     );
     Ok(())
 }
@@ -183,6 +188,22 @@ pub(crate) fn run(cx: &mut App, engine: Engine) {
                 eprintln!("Workspace benchmark failed {e}");
                 cx.update(|cx| cx.quit());
                 return;
+            }
+        }
+        let settle = std::env::var("WB_BENCH_SETTLE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(180);
+        for second in 1..=settle {
+            pause(cx, 1000).await;
+            if second == 1 || second % 5 == 0 || second == settle {
+                let (bytes, [native, terminals, previews, views, layers]) =
+                    ghostty_host::workspace_footprint();
+                eprintln!(
+                    "workspace-settle {second}s {:.2} MiB windows={native} terminals={terminals} previews={previews} views={views} layers={layers}",
+                    bytes as f64 / 1048576.
+                );
             }
         }
         eprintln!("Workspace benchmark complete");

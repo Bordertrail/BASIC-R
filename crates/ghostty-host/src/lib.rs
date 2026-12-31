@@ -2903,11 +2903,15 @@ mod project_shell;
 pub mod search_metrics;
 
 #[cfg(debug_assertions)]
-pub fn footprint() -> u64 {
+pub fn workspace_footprint() -> (u64, [usize; 5]) {
     unsafe extern "C" {
-        fn wb_memory_sample() -> u64;
+        fn wb_memory_sample(live: *mut usize) -> u64;
     }
-    unsafe { wb_memory_sample() }
+    let mut live = [0; 5];
+    // The bridge writes five counts for windows, terminals, web views, GPUI
+    // views and their backing layers. The call stays on the AppKit thread.
+    let bytes = unsafe { wb_memory_sample(live.as_mut_ptr()) };
+    (bytes, live)
 }
 #[cfg(debug_assertions)]
 impl Pane {
