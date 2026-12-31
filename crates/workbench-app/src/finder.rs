@@ -227,6 +227,26 @@ impl Finder {
             scan.cancel(&mut self.names);
         }
     }
+    // Once the recursive stream is detached, this snapshot cannot be
+    // refreshed incrementally again. Drop its per-file allocations away
+    // from the window thread without touching open tabs or search history.
+    pub(super) fn discard_index(&mut self, cx: &App) {
+        self.refreshed = false;
+        self.names.rescan();
+        if let Some(index) = self.index.take() {
+            cx.background_executor()
+                .spawn(async move { drop(index) })
+                .detach();
+        }
+    }
+    #[cfg(debug_assertions)]
+    pub(super) fn fixture_index(&mut self, root: &std::path::Path) -> std::sync::Weak<FileIndex> {
+        let index = Arc::new(FileIndex::build(root, &AtomicBool::new(false)).unwrap());
+        let weak = Arc::downgrade(&index);
+        self.index = Some(index);
+        self.refreshed = true;
+        weak
+    }
     pub fn stop(&mut self) {
         self.stop_scan();
         self.context_cache = Default::default();
@@ -406,6 +426,9 @@ impl Workbench {
                     .is_none_or(|paths| hit.path.ancestors().any(|dir| paths.contains(dir)))
             });
         f.names.merge(names);
+        if f.names.paths().is_none() {
+            f.discard_index(cx);
+        }
         if self.modal != Some(Modal::Finder) {
             return;
         }

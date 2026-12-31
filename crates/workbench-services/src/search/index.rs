@@ -4,10 +4,35 @@ use crate::{collation::Name, watch::Names};
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc};
 
 struct Entry {
-    path: PathBuf,
-    lower: String,
+    // Most source paths already match the normalized lookup key. Only keep
+    // a second allocation if the actual filesystem spelling differs.
+    original: Option<Box<Path>>,
+    lower: Box<str>,
     basename: usize,
     depth: usize,
+}
+
+impl Entry {
+    fn new(path: PathBuf) -> Self {
+        let text = path.to_string_lossy();
+        let lower = if text.is_ascii() {
+            text.to_ascii_lowercase()
+        } else {
+            crate::collation::display_key(&text.to_lowercase())
+        };
+        Self {
+            basename: lower.rfind('/').map_or(0, |i| i + 1),
+            depth: path.iter().count(),
+            original: (path.to_str() != Some(&lower)).then(|| path.into_boxed_path()),
+            lower: lower.into_boxed_str(),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.original
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&*self.lower))
+    }
 }
 
 pub struct FileIndex(Vec<Arc<Entry>>);
@@ -53,43 +78,33 @@ fn ordered(files: Vec<PathBuf>, cancel: &AtomicBool) -> io::Result<Vec<Arc<Entry
     // for a whole-project Foundation sort or key conversion.
     const RUN: usize = 1024;
     objc2::rc::autoreleasepool(|_| {
-        let mut keys = Vec::with_capacity(files.len());
-        for path in files {
+        let mut files = files.into_iter();
+        let mut entries = Vec::with_capacity(files.len());
+        let mut queues = Vec::with_capacity(files.len().div_ceil(RUN));
+        let mut heap = BinaryHeap::with_capacity(queues.capacity());
+        while files.len() != 0 {
             check(cancel)?;
-            keys.push((Name::path(&path), path));
-        }
-        let mut queues = Vec::new();
-        let mut heap = BinaryHeap::new();
-        for (i, run) in keys.chunks_mut(RUN).enumerate() {
-            check(cancel)?;
-            run.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-            let mut stream = run.iter_mut();
-            if let Some((key, _)) = stream.next() {
-                heap.push(Reverse((&*key, i, 0usize)))
+            let mut run = Vec::with_capacity(files.len().min(RUN));
+            for path in files.by_ref().take(RUN) {
+                check(cancel)?;
+                run.push((Name::path(&path), path));
+            }
+            run.sort_unstable();
+            let mut stream = run.into_iter();
+            if let Some((key, path)) = stream.next() {
+                heap.push(Reverse((key, path, queues.len())));
             }
             queues.push(stream);
         }
-        let mut order = Vec::new();
-        while let Some(Reverse((_, i, j))) = heap.pop() {
+        drop(files);
+        // Release each Foundation sort key as soon as the corresponding
+        // entry is built. Use the same raw-path tie break across runs.
+        while let Some(Reverse((_, path, i))) = heap.pop() {
             check(cancel)?;
-            order.push(i * RUN + j);
-            if let Some((key, _)) = queues[i].next() {
-                heap.push(Reverse((&*key, i, j + 1)))
+            entries.push(Arc::new(Entry::new(path)));
+            if let Some((key, path)) = queues[i].next() {
+                heap.push(Reverse((key, path, i)));
             }
-        }
-        let mut entries = Vec::with_capacity(keys.len());
-        for index in order {
-            check(cancel)?;
-            let path = std::mem::take(&mut keys[index].1);
-            let lower = crate::collation::display_key(&path.to_string_lossy().to_lowercase());
-            let basename = lower.rfind('/').map_or(0, |i| i + 1);
-            let depth = path.iter().count();
-            entries.push(Arc::new(Entry {
-                path,
-                lower,
-                basename,
-                depth,
-            }));
         }
         Ok(entries)
     })
@@ -137,7 +152,7 @@ impl FileIndex {
         let mut unchanged = Vec::with_capacity(self.0.len());
         for entry in &self.0 {
             check(cancel)?;
-            if !entry.path.ancestors().any(|dir| changes.contains(dir)) {
+            if !entry.path().ancestors().any(|dir| changes.contains(dir)) {
                 unchanged.push(entry.clone());
             }
         }
@@ -149,11 +164,11 @@ impl FileIndex {
             let mut prior = unchanged.into_iter();
             for entry in added {
                 check(cancel)?;
-                let key = Name::path(&entry.path);
+                let key = Name::path(entry.path());
                 let n = prior.as_slice().partition_point(|e| {
-                    Name::path(&e.path)
+                    Name::path(e.path())
                         .cmp(&key)
-                        .then(e.path.cmp(&entry.path))
+                        .then_with(|| e.path().cmp(entry.path()))
                         .is_lt()
                 });
                 merged.extend(prior.by_ref().take(n));
@@ -176,7 +191,7 @@ impl FileIndex {
             if cancel.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if !in_scope(&entry.path, &scope) {
+            if !scope.is_empty() && !in_scope(entry.path(), &scope) {
                 continue;
             }
             let name = &entry.lower[entry.basename..];
@@ -195,7 +210,7 @@ impl FileIndex {
         let hits = best
             .into_sorted_vec()
             .into_iter()
-            .map(|(_, _, i)| Hit::file(self.0[i].path.clone()))
+            .map(|(_, _, i)| Hit::file(self.0[i].path().to_owned()))
             .collect();
         Ok(Results { hits, more })
     }
@@ -204,6 +219,45 @@ impl FileIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_keys_never_replace_original_filename_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        for (name, shared) in [
+            ("src/app.rs", true),
+            ("网络/配置.toml", true),
+            ("README.md", false),
+            ("cafe\u{301}/文档.txt", false),
+            ("a/İ.txt", false),
+        ] {
+            let entry = Entry::new(PathBuf::from(name));
+            assert_eq!(entry.original.is_none(), shared);
+            assert_eq!(entry.path().as_os_str(), name);
+            assert_eq!(
+                &*entry.lower,
+                crate::collation::display_key(&name.to_lowercase())
+            );
+        }
+        let raw = std::ffi::OsStr::from_bytes(b"bad/\xff");
+        let entry = Entry::new(PathBuf::from(raw));
+        assert_eq!(entry.path().as_os_str(), raw);
+    }
+
+    #[test]
+    fn merge_across_runs_keeps_the_same_spelling_order_as_incremental_refresh() {
+        let mut files = vec![PathBuf::from("é/file")];
+        files.extend((0..1023).map(|i| PathBuf::from(format!("src/file{i}"))));
+        files.push(PathBuf::from("e\u{301}/file"));
+        let mut expected = files.clone();
+        expected.sort_by_cached_key(|path| (Name::path(path), path.clone()));
+        let actual = ordered(files, &AtomicBool::new(false)).unwrap();
+        assert!(
+            actual
+                .iter()
+                .map(|entry| entry.path())
+                .eq(expected.iter().map(PathBuf::as_path))
+        );
+    }
+
     #[test]
     fn incremental_rename_ignores_links_and_matches_a_fresh_index() -> io::Result<()> {
         use crate::watch::Changes;
@@ -228,7 +282,7 @@ mod tests {
         let untouched = initial
             .0
             .iter()
-            .find(|e| e.path == Path::new("src/main.rs"))
+            .find(|e| e.path() == Path::new("src/main.rs"))
             .unwrap();
         fs::rename(root.join("资料/原名"), root.join("资料/新名"))?;
         fs::remove_file(root.join("target/one"))?;
@@ -251,7 +305,7 @@ mod tests {
         let paths = |idx: &FileIndex| {
             idx.0
                 .iter()
-                .map(|entry| entry.path.clone())
+                .map(|entry| entry.path().to_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(paths(&next), paths(&FileIndex::build(&root, &cancel)?));

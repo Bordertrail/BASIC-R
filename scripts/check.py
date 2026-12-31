@@ -1613,7 +1613,7 @@ if args.window_find or args.all:
 if args.monitor or args.all:
     with tempfile.TemporaryDirectory(prefix="Workbench monitor ") as directory:
         check("--windows-check",4,["Monitor sheet_live=true draft=true",
-              "Monitor switched=true old_released=true returned=true",
+              "Monitor old_filename_index_released=true","Monitor switched=true old_released=true returned=true",
               "Monitor tools_pause=true released_after_five=true resumed=true",
               "Monitor hidden=true restored=true minimized_unchanged=true"],
               Path(directory),catalog="monitor")

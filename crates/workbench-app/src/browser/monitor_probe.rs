@@ -1,6 +1,9 @@
 use super::*;
 use ghostty_host::titles::{self, ProjectFocus};
 
+struct WatchedIndex(std::sync::Weak<workbench_services::search::FileIndex>);
+impl Global for WatchedIndex {}
+
 impl Browser {
     fn watching(&self) -> bool {
         (self.events.is_some() || self.watch.is_some()) && self.paused.is_none() && !self.detached
@@ -68,6 +71,9 @@ impl Workbench {
                 if !active || self.modal.is_some() || !self.unsaved() {
                     return false;
                 }
+                let index = self.finder.fixture_index(&root);
+                assert!(index.upgrade().is_some());
+                cx.set_global(WatchedIndex(index));
                 self.switch(Some(child), w, cx);
             }
             6 => {
@@ -76,6 +82,7 @@ impl Workbench {
                 };
                 if focus != ProjectFocus::Other
                     || !state.released()
+                    || cx.global::<WatchedIndex>().0.upgrade().is_some()
                     || !state
                         .paused
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
@@ -83,6 +90,7 @@ impl Workbench {
                 {
                     return false;
                 }
+                eprintln!("Monitor old_filename_index_released=true");
                 std::fs::write(root.join("后台新增"), "data").unwrap();
                 w.activate_window();
             }

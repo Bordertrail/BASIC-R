@@ -377,6 +377,9 @@ impl Workbench {
                     self.browser.watch = None;
                     self.browser.detached = true;
                     self.browser.changes.rescan();
+                    if self.modal != Some(Modal::Finder) {
+                        self.finder.discard_index(cx);
+                    }
                 }
                 return;
             }
