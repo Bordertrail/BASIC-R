@@ -16,7 +16,7 @@ import re
 import subprocess
 import tempfile
 import time
-from window_session import window_session
+from window_session import capture_group, window_session
 
 app = Path(os.environ.get("WB_BUNDLE", "dist/BASIC-R.app")).resolve()
 exe = app / "Contents/MacOS/BASIC-R"
@@ -85,19 +85,17 @@ def _check(mode, count, markers, workspace=None, resume=False, splits=False, ord
         if args.scroll_layout:
             assert mode == "--bulk-check"
             env["WB_SCROLL_LAYOUT"]="1"
+        if kitty == "keys" or foreground == "reveal":
+            env.pop("WB_SCREENSHOTS", None)
         if args.all and (directory := env.get("WB_SCREENSHOTS")):
-            # Several independent probes visit the same setting or sheet. Never
-            # replace evidence from a previous run or count one image twice.
-            groups = (
-                ("quit-review",catalog=="quit-review"), ("reviewshots",reviewshots), ("history",history), ("pickers",pickers), ("gitlists", gitlists), ("typography",typography), ("gitdraft",gitdraft),
-                ("diagnostics",diagnostics), ("clip",clip), ("kitty",kitty), ("strip",strip), ("tree",tree), ("drag-tree",drag_tree), ("outline",outline), ("syntax",syntax), ("task-log",task_log), ("service-timeout",service_splits=="timeout"), ("service-history",service_splits=="history"), ("service-splits",service_splits and service_splits not in ("group-project","group-tools","endpoint")), ("search",search), ("appearance",appearance), ("readonly",readonly), ("panel",panel), ("ordinary",ordinary),
-                ("styles",styles), ("splits",splits), ("quick",quick),
-                ("editing",editing), ("manual-cli",manual_cli), (f"cli-history-{cli_history}",cli_history), ("cli-recovery",cli_recovery), ("files",file_ui)
-            )
-            name = next((name for name,enabled in groups if enabled),None)
+            # A second producer must never overwrite the first one's evidence.
+            name = capture_group(locals())
             if name:
                 folder = Path(directory) / name
-                folder.mkdir()
+                try:
+                    folder.mkdir()
+                except FileExistsError as error:
+                    raise WindowFailure(f"Duplicate screenshot group {name}") from error
                 env["WB_SCREENSHOTS"] = str(folder)
             else:
                 env.pop("WB_SCREENSHOTS")

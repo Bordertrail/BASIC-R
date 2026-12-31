@@ -5,6 +5,35 @@ import fcntl
 from cleanup import ROOT, locked
 
 
+def capture_group(options):
+    """Return the producer of the snapshots for one --all probe, if any."""
+    if options.get("parent_sheet"):
+        return None  # ClipHost uses the clipboard fixture without its captures.
+    if options.get("catalog") == "quit-review":
+        return "quit-review"
+    if options.get("kitty") is True:
+        return "kitty"
+    if options.get("foreground") is True:
+        return "git-foreground"
+    services = options.get("service_splits")
+    if services is True or services == "layout":
+        return "service-splits"
+    if services in ("timeout", "history"):
+        return f"service-{services}"
+    phase = options.get("cli_history")
+    if phase in ("initial", "reopen"):
+        return f"cli-history-{phase}"
+    for flag in (
+        "reviewshots", "history", "pickers", "gitlists", "typography", "gitdraft",
+        "diagnostics", "clip", "strip", "viewer", "tree", "drag_tree", "outline",
+        "syntax", "task_log", "search", "appearance", "readonly", "panel",
+        "ordinary", "styles", "splits", "quick", "editing", "manual_cli", "cli_recovery",
+    ):
+        if options.get(flag):
+            return flag.replace("_", "-")
+    return "files" if options.get("file_ui") else None
+
+
 def window_session(executable, root=ROOT):
     # Coordinate acquisition with publication and cleanup. lsof observes the
     # open file while the suite waits for focus and when no child is running.

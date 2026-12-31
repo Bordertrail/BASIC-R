@@ -15,7 +15,29 @@ import cleanup
 import install_local
 import scratch
 from bundle import NAME
-from window_session import window_session
+from window_session import capture_group, window_session
+
+
+class WindowCaptures(unittest.TestCase):
+    def test_shared_fixtures_have_one_capture_producer_per_group(self):
+        for probe in (
+            {"kitty": "keys"}, {"foreground": "reveal"},
+            {"clip": True, "parent_sheet": "ClipHost"}, {"cli_history": "early"},
+            *({"service_splits": kind} for kind in
+              ("group-project", "group-tools", "endpoint", "undo", "vacant")),
+        ):
+            with self.subTest(probe=probe):
+                self.assertIsNone(capture_group(probe))
+        producers = (
+            {"kitty": True}, {"foreground": True}, {"viewer": True}, {"clip": True},
+            {"service_splits": True}, {"service_splits": "timeout"},
+            {"service_splits": "history"}, {"cli_history": "initial"},
+            {"cli_history": "reopen"}, {"file_ui": True}, {"catalog": "quit-review"},
+        )
+        self.assertEqual([capture_group(probe) for probe in producers], [
+            "kitty", "git-foreground", "viewer", "clip", "service-splits", "service-timeout",
+            "service-history", "cli-history-initial", "cli-history-reopen", "files", "quit-review",
+        ])
 
 
 def digest(app):
