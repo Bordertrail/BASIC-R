@@ -914,7 +914,11 @@ static void restoreInput(WBTerminal *v);
 - (BOOL)terminalEquivalent:(NSEvent *)e {
     if(!_surface || e.type!=NSEventTypeKeyDown)return NO;
     ghostty_input_key_s key=wbTerminalKeyEvent(e,e,e.isARepeat?GHOSTTY_ACTION_REPEAT:GHOSTTY_ACTION_PRESS);
-    key.text=e.characters.UTF8String ?: "";
+    // A performable binding (Shift+arrow without a selection) can fall
+    // through to the PTY. Filter AppKit function-key scalars just as in
+    // keyDown: so Ghostty retains Shift and encodes the physical key.
+    NSString *text=wbEventText(e);
+    key.text=text.UTF8String;
     if(!ghostty_surface_key_is_binding(_surface,key,NULL))return NO;
     // AppKit may consume a Control sequence leader (e.g. Control-X)
     // to finish a composition. Do not start a Ghostty sequence before

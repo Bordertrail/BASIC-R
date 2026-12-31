@@ -983,7 +983,7 @@ if args.intents or args.all:
 if args.key_equivalent or args.all:
     check("--edit-check",2,["Equivalent first=1 second=1 zero=1 stale=1 paired=1",
           "Terminal drop marked=1 cancelled=1 pending=1 resumed=1",
-          "Equivalent utf8=1","Equivalent synthetic_escape=1","Equivalent once=1 ctrl=1 repeated=1 marked=1 focus=1",
+          "Equivalent utf8=1","Equivalent arrows=1","Equivalent synthetic_escape=1","Equivalent once=1 ctrl=1 repeated=1 marked=1 focus=1",
           "Equivalent slash=1 enter=1","Equivalent empty_cancel=1 consumed=1 split_pending=1 cleared=1",
           "Equivalent pty=true isolated=true"],kitty="keys")
     if args.key_equivalent:

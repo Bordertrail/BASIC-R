@@ -965,9 +965,9 @@ impl Workbench {
                             if std::env::var("WB_KITTY_TEST").as_deref()==Ok("keys") {
                                 let pane=&s.shells[0];
                                 let ok=match step {
-                                    0=>{pane.view.focus_handle(cx).focus(w,cx);s.shells[1].fixture_equivalent(4)}
-                                    1..=3=>pane.fixture_equivalent(step),
-                                    4=>s.shells[1].fixture_equivalent(5),
+                                    0=>{pane.view.focus_handle(cx).focus(w,cx);s.shells[1].fixture_equivalent(0)}
+                                    1..=4=>pane.fixture_equivalent(step),
+                                    5=>s.shells[1].fixture_equivalent(5),
                                     _ if !s.shells[1].probe(c"EQUIV-END",c"NO-MATCH",false)=>false,
                                     _=>{
                                         let pty=pane.probe(c"EQUIV-END true",c"EQUIV-END false",false);

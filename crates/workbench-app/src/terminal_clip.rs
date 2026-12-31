@@ -579,13 +579,29 @@ pub(super) fn kitty_peer() {
     let mut buf = Vec::new();
     let mut count = 0;
     let mut private = false;
+    let mut utf8 = false;
     let mut out = std::io::stdout().lock();
     for byte in std::io::stdin().lock().bytes().map_while(Result::ok) {
         buf.push(byte);
-        if buf.ends_with(b"!keys!") {
-            let utf8 = buf == "中🙂e\u{301}拖入!keys!".as_bytes();
+        if buf.ends_with(b"!arrows!") {
+            utf8 = buf == "中🙂e\u{301}拖入!arrows!".as_bytes();
+            // Disambiguate keys without forcing every key to use CSI encoding.
+            writeln!(out, "\x1b[>1uARROWS-READY\r").unwrap();
+            out.flush().unwrap();
+            buf.clear();
+        } else if buf.ends_with(b"!keys!") {
             let empty = buf == b"!keys!";
-            writeln!(out, "\x1b[>11uEQUIV-READY utf8={utf8} empty={empty}\r").unwrap();
+            buf.truncate(buf.len() - 6);
+            let arrows =
+                buf == b"\x1b[1;2D\x1b[1;2D\x1b[1;2C\x1b[1;2C\x1b[1;2A\x1b[1;2A\x1b[1;2B\x1b[1;2B";
+            writeln!(
+                out,
+                "\x1b[>11uEQUIV-READY utf8={utf8} empty={empty} arrows={arrows}\r"
+            )
+            .unwrap();
+            if !empty && !arrows {
+                writeln!(out, "Unexpected arrow bytes {buf:x?}\r").unwrap();
+            }
             out.flush().unwrap();
             buf.clear();
         } else if buf.ends_with(b"!end!") {

@@ -717,9 +717,9 @@ bool wb_fixture_equivalent(void *ptr,uint32_t step){
     WBTerminal *v=(__bridge WBTerminal *)ptr;
     if(!testing || !v.surface || v.hasMarkedText)return false;
     // Start and close a separate recording on the other PTY without focusing it.
-    if(step==4 || step==5){
+    if(step==0 || step==5){
         if(step==5 && ![screenText(v) containsString:@"EQUIV-READY"])return false;
-        ghostty_surface_text(v.surface,step==4?"!keys!":"!end!",step==4?6:5);
+        ghostty_surface_text(v.surface,step==0?"!keys!":"!end!",step==0?6:5);
         return true;
     }
     if(!wb_ready(ptr))return false;
@@ -746,17 +746,36 @@ bool wb_fixture_equivalent(void *ptr,uint32_t step){
         }
         // Queue the delimiter behind the same asynchronous paste path as Finder.
         dispatch_async(dispatch_get_main_queue(),^{
-            if(v.surface)ghostty_surface_text(v.surface,"!keys!",6);
+            if(v.surface)ghostty_surface_text(v.surface,"!arrows!",8);
         });
         return true;
     }
-    if(step==3){
+    if(step==2){
+        if(![screenText(v) containsString:@"ARROWS-READY"])return false;
+        // With no selection these performable bindings must reach the PTY.
+        const unsigned short codes[]={kVK_LeftArrow,kVK_RightArrow,kVK_UpArrow,kVK_DownArrow};
+        NSArray *names=@[@"\uf702",@"\uf703",@"\uf700",@"\uf701"];
+        for(int i=0;i<4;i++){
+            for(int phase=0;phase<3;phase++){
+                NSEvent *e=[NSEvent keyEventWithType:phase==2?NSEventTypeKeyUp:NSEventTypeKeyDown
+                    location:NSZeroPoint modifierFlags:NSEventModifierFlagShift|NSEventModifierFlagFunction|NSEventModifierFlagNumericPad
+                    timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:v.window.windowNumber context:nil
+                    characters:names[i] charactersIgnoringModifiers:names[i] isARepeat:phase==1 keyCode:codes[i]];
+                if(phase==2)[v keyUp:e];
+                else if(![v performKeyEquivalent:e])[v keyDown:e];
+            }
+        }
+        ghostty_surface_text(v.surface,"!keys!",6);
+        return true;
+    }
+    if(step==4){
         NSString *screen=screenText(v);
         if(![screen containsString:@"EQUIV-END"])return false;
         fprintf(stderr,"Equivalent response=%s\n",screen.UTF8String);
         return true;
     }
-    if(step!=2 || ![screenText(v) containsString:@"EQUIV-READY"])return false;
+    if(step!=3 || ![screenText(v) containsString:@"EQUIV-READY"])return false;
+    fprintf(stderr,"Equivalent arrows=%d\n",[screenText(v) containsString:@"arrows=true"]);
     fprintf(stderr,"Equivalent utf8=%d\n",[screenText(v) containsString:@"EQUIV-READY utf8=true"]);
     NSEvent *(^key)(NSEventType,NSTimeInterval) = ^NSEvent *(NSEventType type,NSTimeInterval stamp) {
         return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
