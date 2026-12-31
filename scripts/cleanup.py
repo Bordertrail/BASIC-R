@@ -23,6 +23,9 @@ from version import FIRST, NOTES, PREFIX
 
 ROOT = Path(__file__).resolve().parents[1]
 STAMP = ".basic-r-complete"
+# App, package, release notes and source each have a hex digest followed by
+# one ASCII space or the final newline. Older records have fewer fields.
+MAX_STAMP_BYTES = 4 * (hashlib.sha256().digest_size * 2 + 1)
 PKG = "BASIC-R.pkg"
 SOURCE = "BASIC-R-source.tar.gz"
 TRANSIENT = ".basic-r-transient"
@@ -64,7 +67,7 @@ def completed(base, pattern):
         if not re.fullmatch(pattern, folder.name) or folder.is_symlink() or not folder.is_dir():
             continue
         stamp = folder / STAMP
-        if not stamp.is_symlink() and stamp.is_file() and stamp.stat().st_size <= 256:
+        if not stamp.is_symlink() and stamp.is_file() and stamp.stat().st_size <= MAX_STAMP_BYTES:
             try:
                 value = stamp.read_text(encoding="ascii").strip()
             except UnicodeError:

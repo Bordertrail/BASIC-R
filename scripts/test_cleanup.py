@@ -37,7 +37,7 @@ class Retention(unittest.TestCase):
         self.apps = self.root / "Applications"
         self.apps.mkdir()
 
-    def publish(self, version, number=None):
+    def publish(self, version, number=None, verify=digest):
         with tempfile.TemporaryDirectory(dir=self.root) as folder:
             stage = Path(folder)
             app = build(stage / "root", version)
@@ -48,7 +48,24 @@ class Retention(unittest.TestCase):
             (app / "Contents/Resources" / cleanup.NOTES).write_text(version)
             (stage / cleanup.PKG).write_text(version)
             (stage / cleanup.SOURCE).write_text("source-" + version)
-            return cleanup.publish(stage, self.dist, digest)
+            return cleanup.publish(stage, self.dist, verify)
+
+    def test_release_with_four_full_sha256_records_rotates_and_republishes(self):
+        def verify(app):
+            return cleanup.sha(install_local.binary_path(app))
+
+        first = self.publish("a", verify=verify)
+        self.assertEqual((first / cleanup.STAMP).stat().st_size, 260)
+        self.assertEqual(first, self.publish("a", verify=verify))
+        second = self.publish("b", verify=verify)
+        third = self.publish("c", verify=verify)
+        self.assertCountEqual(self.dist.glob("release-*"), [second, third])
+        with patch.object(install_local, "verify", side_effect=verify):
+            archive = self.dist / "rollback"
+            current, _ = install_local.install(second / NAME, self.apps, archive)
+            _, rollback = install_local.install(third / NAME, self.apps, archive, current)
+        self.assertEqual(rollback, second / NAME)
+        self.assertFalse(list(archive.glob("*/" + NAME)))
 
     def test_number_is_from_bundle_and_collision_does_not_replace_anything(self):
         original = self.publish("a", 217)
