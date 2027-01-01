@@ -1,6 +1,6 @@
 # BASIC-R 性能与内存专项分析
 
-> 本文保留候选 110 改动前的分析和当时的源码行号。候选 111 的处理结果、复测数据与待验条件见[性能与内存优化验收](BASIC-R性能与内存优化验收.md)。
+> 本文保留候选 110 改动前的分析。链接中的 `L` 表示当时未提交工作树的行号，源码链接打开当前文件，部分实现已移到其他模块。候选 111 的处理结果、复测数据与待验条件见[性能与内存优化验收](BASIC-R性能与内存优化验收.md)。
 
 2026-12-29 · Apple M1 Max（10 核） · 32 GiB · macOS 15.6.1 · arm64
 
@@ -17,7 +17,7 @@
 ## 1. 数据口径与现场拆解
 
 - **现场采样**使用已安装、运行超过 8 小时的 109 版，基线提交 `e212dda`。只读观察进程和系统内存，没有切换项目、结束会话或读取用户文件正文。
-- **代码审查和隔离测试**使用包含本地未提交改动的 110 工作树，包括 Codex 标签备注。覆盖 Rust 应用、服务库、原生桥接、仓库内 GPUI 和 [锁定的 Ghostty 版本](../scripts/engine.sh#L5)。110 并未替换已安装版本。
+- **代码审查和隔离测试**使用包含本地未提交改动的 110 工作树，包括 Codex 标签备注。覆盖 Rust 应用、服务库、原生桥接、仓库内 GPUI 和 [锁定的 Ghostty 版本 · L5](../scripts/engine.sh)。110 并未替换已安装版本。
 - **内存**采用 macOS `phys_footprint`，统一为 MiB（2²⁰ 字节）。RSS 是另一种统计口径。压缩或换出部分已经反映在相应账目里，不能再相加。图形资源也不能当作可立即释放的 Rust 堆内存。
 - **耗时**为本机测量的墙钟时间。除明确注明为主线程的操作外，不将后台任务耗时当成 UI 阻塞时长。示例压力数据反映规模上限附近的情况，不能代表所有日常文件。
 
@@ -59,7 +59,7 @@ BASIC-R 主进程约占这组统计的 9%。子进程的启动来源、用途和
 
 ### 2.1 窗口、Shell 与终端回收
 
-[项目循环脚本](../scripts/benchmark.py)和[应用内采样逻辑](../crates/workbench-app/src/benchmark.rs#L39)运行在 110 调试包中。一次进程跑 5 轮，每轮 9 个阶段，在临时目录创建两个 Git 项目，经历项目工具、Markdown、关闭、双项目恢复、激活和切换。各阶段稳定 800 ms 后取 5 次读数的中位数。下表再取 5 轮中位数。
+[项目循环脚本](../scripts/benchmark.py)和[应用内采样逻辑 · L39](../crates/workbench-app/src/benchmark.rs)运行在 110 调试包中。一次进程跑 5 轮，每轮 9 个阶段，在临时目录创建两个 Git 项目，经历项目工具、Markdown、关闭、双项目恢复、激活和切换。各阶段稳定 800 ms 后取 5 次读数的中位数。下表再取 5 轮中位数。
 
 | 阶段 | 主进程 MiB | 解读 |
 |---|---:|---|
@@ -70,9 +70,9 @@ BASIC-R 主进程约占这组统计的 9%。子进程的启动来源、用途和
 | 激活第二个 / 切回第一个 | 103.97 / 104.04 | 反复切换并未重复创建同一项目窗口 |
 | 关闭两个项目后 | 47.27 | 逐轮为 46.74、46.32、47.30、47.27、47.38 |
 
-进程第一次创建窗口前为 18.13 MiB，首次关闭所有窗口后公共资源仍在。5 轮共创建并释放 15 个终端 surface，末轮比首轮关闭双项目后多 0.64 MiB。短测没有发现明显的逐轮累积，不能排除更长时间或真实负载下的问题。[历史 50 轮记录](测试与验收报告.md#L2210)也可用作后续回归参考。
+进程第一次创建窗口前为 18.13 MiB，首次关闭所有窗口后公共资源仍在。5 轮共创建并释放 15 个终端 surface，末轮比首轮关闭双项目后多 0.64 MiB。短测没有发现明显的逐轮累积，不能排除更长时间或真实负载下的问题。[历史 50 轮记录](测试与验收报告.md#2026-12-27-0021连续开关与恢复)也可用作后续回归参考。
 
-[标准性能测试](../scripts/startup.py#L274)在锁屏时拿到了 Shell 提示，但没有收到文件树的下一帧。标准启动 30 次计划中首轮失败、其余 29 次跳过，回显、可见搜索、滚动也未取得有效结果。为分离后台开销，仅在独立 Release 测量副本中替换了[首次等待画面的逻辑](../crates/workbench-app/src/browser/metrics.rs#L119)，主动绘制一次，随后按原有空闲采样方法运行。没有用它推算前台启动速度。
+[标准性能测试 · L274](../scripts/startup.py)在锁屏时拿到了 Shell 提示，但没有收到文件树的下一帧。标准启动 30 次计划中首轮失败、其余 29 次跳过，回显、可见搜索、滚动也未取得有效结果。为分离后台开销，仅在独立 Release 测量副本中替换了[首次等待画面的逻辑 · L119](../crates/workbench-app/src/browser/metrics.rs)，主动绘制一次，随后按原有空闲采样方法运行。没有用它推算前台启动速度。
 
 | 空闲 zsh 数量 | 主进程 footprint 中位数 | P95 | 平均单核 CPU | 首尾内存变化 |
 |---:|---:|---:|---:|---:|
@@ -84,7 +84,7 @@ BASIC-R 主进程约占这组统计的 9%。子进程的启动来源、用途和
 
 ### 2.2 图片缓存和 CSV 实际调用次数
 
-**图片缓存可重复复现。** 在独立的 110 Release 测量副本里，通过 GPUI 的 `Image::get_render_image` 访问与 [剪贴板预览](../crates/workbench-app/src/clipboard.rs#L651) 和 [终端图片确认](../crates/workbench-app/src/terminal_clip.rs#L171) 共用的解码资产缓存。每轮从新进程开始，先重复请求同一张合成 PNG 100 次，再逐张加入 99 张不同的 700×700 PNG。每次立即释放调用者的强引用，用弱引用观察对象。最后只在测试副本显式调用 `remove_asset` 作为对照。未访问系统剪贴板，未执行真实面板绘制或纹理上传。
+**图片缓存可重复复现。** 在独立的 110 Release 测量副本里，通过 GPUI 的 `Image::get_render_image` 访问与 [剪贴板预览 · L651](../crates/workbench-app/src/clipboard.rs) 和 [终端图片确认 · L171](../crates/workbench-app/src/terminal_clip.rs) 共用的解码资产缓存。每轮从新进程开始，先重复请求同一张合成 PNG 100 次，再逐张加入 99 张不同的 700×700 PNG。每次立即释放调用者的强引用，用弱引用观察对象。最后只在测试副本显式调用 `remove_asset` 作为对照。未访问系统剪贴板，未执行真实面板绘制或纹理上传。
 
 | 测试进程 footprint，MiB | 第 1 轮 | 第 2 轮 | 第 3 轮 |
 |---|---:|---:|---:|
@@ -101,7 +101,7 @@ BASIC-R 主进程约占这组统计的 9%。子进程的启动来源、用途和
 
 ### 2.3 文件预览的时间和占用
 
-直接调用 Release 服务库 [Document::open_for_view](../crates/workbench-services/src/files.rs#L141)、[Viewer::render](../crates/workbench-services/src/preview/viewer.rs#L363) 和 [same_baseline](../crates/workbench-services/src/files/save.rs#L68)。各样例 5 次新进程，表内为中位数。起始 footprint 约 1.84–1.86 MiB。模拟复核期间旧文档、首屏 HTML 和新文档同时存在，分别在函数返回时测量。**这些是独立进程的阶段读数，既不含 WebKit、GPU 和原生视图，也不等于应用真实峰值。**
+直接调用 Release 服务库 [Document::open_for_view · L141](../crates/workbench-services/src/files.rs)、[Viewer::render · L363](../crates/workbench-services/src/preview/viewer.rs) 和 [same_baseline · L68](../crates/workbench-services/src/files/save.rs)。各样例 5 次新进程，表内为中位数。起始 footprint 约 1.84–1.86 MiB。模拟复核期间旧文档、首屏 HTML 和新文档同时存在，分别在函数返回时测量。**这些是独立进程的阶段读数，既不含 WebKit、GPU 和原生视图，也不等于应用真实峰值。**
 
 | 输入 | 首次打开 | 生成首屏 | 再次打开 | 首次打开后 | 两份文档并存 |
 |---|---:|---:|---:|---:|---:|
@@ -136,14 +136,14 @@ BASIC-R 主进程约占这组统计的 9%。子进程的启动来源、用途和
 
 **影响**　多次看不同的截图、确认粘贴图片后，即使关闭面板，解码结果也可能继续占用内存。
 
-- [缩略图生成](../native/history.inc#L105)最长边为 700 像素。[剪贴板数据库](../crates/workbench-services/src/clipboard.rs#L256)保留 100 条记录。数据库淘汰与 GPUI 进程里的解码缓存独立。实际请求预览才触发加载。
-- [GPUI 的图片分派](../vendor/gpui/src/elements/img.rs#L545)将 `Arc<Image>` 按内容交给解码器，[应用资产缓存](../vendor/gpui/src/app.rs#L3415)强持有已加载结果。在应用代码中没有发现与切图、关闭或清空相配套的资产释放调用。只给 Resource 路径套一层缓存无法覆盖这里。
-- **建议**　以图片内容标识跟踪两个入口的共享使用者。切换、弹窗取消、面板关闭、过期异步结果被丢弃时成对释放。最后一位使用者退出后，释放[纹理图集](../vendor/gpui/src/app.rs#L3495)与[解码资产](../vendor/gpui/src/platform.rs#L3720)。需要保留最近预览时按解码字节数设置上限。终端确认入口的缩略图生成也应避免在 UI 线程同步执行。
+- [缩略图生成 · L105](../native/history.inc)最长边为 700 像素。[剪贴板数据库 · L256](../crates/workbench-services/src/clipboard.rs)保留 100 条记录。数据库淘汰与 GPUI 进程里的解码缓存独立。实际请求预览才触发加载。
+- [GPUI 的图片分派 · L545](../vendor/gpui/src/elements/img.rs)将 `Arc<Image>` 按内容交给解码器，[应用资产缓存 · L3415](../vendor/gpui/src/app.rs)强持有已加载结果。在应用代码中没有发现与切图、关闭或清空相配套的资产释放调用。只给 Resource 路径套一层缓存无法覆盖这里。
+- **建议**　以图片内容标识跟踪两个入口的共享使用者。切换、弹窗取消、面板关闭、过期异步结果被丢弃时成对释放。最后一位使用者退出后，释放[纹理图集 · L3495](../vendor/gpui/src/app.rs)与[解码资产 · L3720](../vendor/gpui/src/platform.rs)。需要保留最近预览时按解码字节数设置上限。终端确认入口的缩略图生成也应避免在 UI 线程同步执行。
 - **验收**　重复同图、100 张不同图、两个窗口共用一张图、解码未完成即关闭。检查存活对象数、图集占用和退出面板 5/30 秒后的 footprint。清除内存缓存不能删除历史数据，也不能让另一窗口出现空白图。
 
 ### 02　消除打开文件和目录展开引起的重复解析
 
-[首次读入](../crates/workbench-app/src/browser.rs#L774)完成后调用 [follow_document](../crates/workbench-app/src/browser.rs#L677)，由 [refresh_tree](../crates/workbench-app/src/browser.rs#L452)产生完整扫描。[Changes::affects](../crates/workbench-services/src/watch.rs#L69)对完整扫描返回真，于是[再次打开当前文件](../crates/workbench-app/src/browser.rs#L500)，最后才在[应用层](../crates/workbench-app/src/browser.rs#L431)比对基线。单纯展开或折叠目录也进入同一条路径。后台任务的版本号会阻止旧结果覆盖当前界面，但已进行的解析开销还在。
+[首次读入 · L774](../crates/workbench-app/src/browser.rs)完成后调用 [follow_document · L677](../crates/workbench-app/src/browser.rs)，由 [refresh_tree · L452](../crates/workbench-app/src/browser.rs)产生完整扫描。[Changes::affects · L69](../crates/workbench-services/src/watch.rs)对完整扫描返回真，于是[再次打开当前文件 · L500](../crates/workbench-app/src/browser.rs)，最后才在[应用层 · L431](../crates/workbench-app/src/browser.rs)比对基线。单纯展开或折叠目录也进入同一条路径。后台任务的版本号会阻止旧结果覆盖当前界面，但已进行的解析开销还在。
 
 **建议**　把树结构刷新、文件监听重绑、磁盘内容复核拆开。首次监控建立前后的变更窗口仍需覆盖。对必须复核的文件先在后台检查身份和原始字节，未变就复用已解析对象。并发刷新只保留一个在执行任务和最新待处理请求。不要只靠 mtime 或文件大小判断。保存前继续独立复核，保留原有冲突处理。
 
@@ -151,33 +151,33 @@ BASIC-R 主进程约占这组统计的 9%。子进程的启动来源、用途和
 
 ### 03　降低隐藏窗口的图形占用和预建控件成本
 
-**现场占用最大，实际可省额度待测。** [项目切换](../crates/workbench-app/src/projects.rs#L810)会复用已打开窗口。[工作台构造](../crates/workbench-app/src/main.rs#L423)预建 4 个源码类视图、11 个查询控件、2 个色板及搜索控件。非普通终端还创建 [WKWebView](../native/bridge.m#L1637)。这能保持项目状态，也会扩大每个项目的固定成本。
+**现场占用最大，实际可省额度待测。** [项目切换 · L810](../crates/workbench-app/src/projects.rs)会复用已打开窗口。[工作台构造 · L423](../crates/workbench-app/src/main.rs)预建 4 个源码类视图、11 个查询控件、2 个色板及搜索控件。非普通终端还创建 [WKWebView · L1637](../native/bridge.m)。这能保持项目状态，也会扩大每个项目的固定成本。
 
-- [GPUI Metal](../vendor/gpui_platform_apple/src/metal_renderer.rs#L195)设置每层最多 3 个 drawable。[窗口遮挡逻辑](../vendor/gpui_platform_macos/src/window.rs#L3443)会停显示链路，系统仍可能保留已分配的 drawable。[原生桥接](../native/bridge.m#L773)和锁定的 Ghostty `src/renderer/generic.zig:1220–1252` 已在不可见时处理交换链回收。现场终端画面计费降至 0 与此相符。
+- [GPUI Metal · L195](../vendor/gpui_platform_apple/src/metal_renderer.rs)设置每层最多 3 个 drawable。[窗口遮挡逻辑 · L3443](../vendor/gpui_platform_macos/src/window.rs)会停显示链路，系统仍可能保留已分配的 drawable。[原生桥接 · L773](../native/bridge.m)和锁定的 Ghostty `src/renderer/generic.zig:1220–1252` 已在不可见时处理交换链回收。现场终端画面计费降至 0 与此相符。
 - **先测**　按窗口、屏幕倍率、可见状态和图层记录实际 drawable 数量与内存。比较单项目、双项目、普通终端、项目工具、快速切换及全部隐藏 30 秒。区分可见但非活动、完全遮挡和最小化。
 - **再改**　优先延迟创建未访问过的 Git 双栏编辑器、预览、设置等控件。随后对隐藏窗口试验释放可重建的图形资源，恢复显示前准备首帧。仅在实验分支比较 3 与 2 个 drawable 的差异。当前尺寸即便某层恰好少留一张也只对应约 28.86 MiB，不能按全部缓冲数量预估节省。
-- **验收**　同时看内存、首次打开 Git / 预览耗时、切回首帧 P95、快速拖动和跨屏掉帧。保留原文件标签、滚动、选区、输入法、未保存内容和 PTY。保留[普通终端撤销关闭](../crates/workbench-app/src/ordinary/undo.rs#L51)所需的会话。
+- **验收**　同时看内存、首次打开 Git / 预览耗时、切回首帧 P95、快速拖动和跨屏掉帧。保留原文件标签、滚动、选区、输入法、未保存内容和 PTY。保留[普通终端撤销关闭 · L51](../crates/workbench-app/src/ordinary/undo.rs)所需的会话。
 
 ### 04　降低大文件预览的多份驻留
 
-**图片。** [图片编码](../crates/workbench-services/src/preview/viewer.rs#L317)保留 Base64 URI，生成 HTML 后[原生处理器](../native/preview.inc#L234)又复制到 NSData。32 MiB 原图加上 URI 和原生 HTML，逻辑载荷约 117 MiB，未含临时字符串和 WebKit 解码。该数字仅为容量推算。JPEG、PNG、GIF、WebP 的[原生检查](../crates/workbench-services/src/preview/image.c#L19)主要读取元信息，其他格式转 PNG 才涉及额外解码和重编码。建议让现有预览协议按会话标识读取不可变的二进制快照，避免内联 Base64，不向 WebKit 开放任意文件路径。
+**图片。** [图片编码 · L317](../crates/workbench-services/src/preview/viewer.rs)保留 Base64 URI，生成 HTML 后[原生处理器 · L234](../native/preview.inc)又复制到 NSData。32 MiB 原图加上 URI 和原生 HTML，逻辑载荷约 117 MiB，未含临时字符串和 WebKit 解码。该数字仅为容量推算。JPEG、PNG、GIF、WebP 的[原生检查 · L19](../crates/workbench-services/src/preview/image.c)主要读取元信息，其他格式转 PNG 才涉及额外解码和重编码。建议让现有预览协议按会话标识读取不可变的二进制快照，避免内联 Base64，不向 WebKit 开放任意文件路径。
 
-**表格。** [CSV](../crates/workbench-services/src/preview/viewer.rs#L105)和 [Excel](../crates/workbench-services/src/preview/viewer.rs#L177)会将整表或多个可见工作表装进嵌套字符串向量。已有 100 万格等保护。[分页](../crates/workbench-services/src/preview/viewer.rs#L26)限制单次生成的行和格数，不能控制解析前后的全量内存。可编辑的小型文本 CSV 有独立路径，应保留。建议大 CSV 记录真实记录边界，只解码当前页及相邻页。Excel 先取工作表目录、按需解析，按字节淘汰非活动页。控制转义后的 HTML 总量及单个超长字段的显示成本，保留完整原始值和原有文件限制。
+**表格。** [CSV · L105](../crates/workbench-services/src/preview/viewer.rs)和 [Excel · L177](../crates/workbench-services/src/preview/viewer.rs)会将整表或多个可见工作表装进嵌套字符串向量。已有 100 万格等保护。[分页 · L26](../crates/workbench-services/src/preview/viewer.rs)限制单次生成的行和格数，不能控制解析前后的全量内存。可编辑的小型文本 CSV 有独立路径，应保留。建议大 CSV 记录真实记录边界，只解码当前页及相邻页。Excel 先取工作表目录、按需解析，按字节淘汰非活动页。控制转义后的 HTML 总量及单个超长字段的显示成本，保留完整原始值和原有文件限制。
 
-**关闭与过期结果。** [切回源码](../crates/workbench-app/src/browser.rs#L267)和[关闭最后文件](../crates/workbench-app/src/browser.rs#L2381)时应检查原生处理器、旧页面、语法树和符号缓存的最后一个引用。先测引用再决定清理时机。对仍在使用的导航请求保留快照，切页后阻止旧回调重新挂载。
+**关闭与过期结果。** [切回源码 · L267](../crates/workbench-app/src/browser.rs)和[关闭最后文件 · L2381](../crates/workbench-app/src/browser.rs)时应检查原生处理器、旧页面、语法树和符号缓存的最后一个引用。先测引用再决定清理时机。对仍在使用的导航请求保留快照，切页后阻止旧回调重新挂载。
 
 **验收**　大图、动图、HEIC、GB18030、多行带引号 CSV、多工作表、含超长转义文本的表格。循环打开及关闭 30 次，分别统计主进程和相关 WebKit 进程的峰值、关闭后基线、首屏和翻页时间。检查 Command + 滚轮缩放、定位和预览搜索。
 
 ### 05　让文件树筛选和编辑器输入避开主线程全文工作
 
-- [文件树筛选入口](../crates/workbench-app/src/browser.rs#L623)同步调用[全行匹配](../crates/workbench-services/src/files/selection.rs#L7)。即便只有几十行可见，也要遍历所有已展开行。小树保留直接路径，大树使用不可变快照、后台筛选和版本校验。复用文件名比较键时要与现有本地化匹配规则一致。快速输入只应用最新结果。
-- [行号索引](../native/ruler.inc#L13)在文本变化后重建。[编辑状态检查](../crates/workbench-app/src/editing.rs#L78)和[高亮调度](../crates/workbench-app/src/symbols.rs#L62)同一修订可能分别取全文，后者在 256 KiB 检查、45/100 ms 防抖之前已跨桥复制。现有 [Tree-sitter 更新](../crates/workbench-services/src/syntax.rs#L141)复用树，但还要全局生成 UTF-16 偏移、运行着色及符号查询。
+- [文件树筛选入口 · L623](../crates/workbench-app/src/browser.rs)同步调用[全行匹配 · L7](../crates/workbench-services/src/files/selection.rs)。即便只有几十行可见，也要遍历所有已展开行。小树保留直接路径，大树使用不可变快照、后台筛选和版本校验。复用文件名比较键时要与现有本地化匹配规则一致。快速输入只应用最新结果。
+- [行号索引 · L13](../native/ruler.inc)在文本变化后重建。[编辑状态检查 · L78](../crates/workbench-app/src/editing.rs)和[高亮调度 · L62](../crates/workbench-app/src/symbols.rs)同一修订可能分别取全文，后者在 256 KiB 检查、45/100 ms 防抖之前已跨桥复制。现有 [Tree-sitter 更新 · L141](../crates/workbench-services/src/syntax.rs)复用树，但还要全局生成 UTF-16 偏移、运行着色及符号查询。
 - **建议**　先按文档身份和修订号共享只读文本，延迟到真正需要时再做完整编码转换。用编辑范围增量更新行索引，符合条件才启动高亮。之后再试按变更范围更新颜色，符号和跨行语法保留完整校验。撤销到原文时仍须准确清除脏标记。
 - **验收**　1 千、1 万、5 万已展开行，中文、组合字符、父子命中和快速回删。编辑 20 KiB、180 KiB、超过高亮上限和接近 2 MiB 的文件，测试中文候选、Emoji、长行、撤销、Command + / 和保存冲突。分别计时主线程文本获取、后台计算和原生高亮应用。
 
 ### 06　拆开构建日志读取、解析和呈现
 
-[任务读取线程](../crates/workbench-services/src/tasks.rs#L268)有 128 KiB 环形尾部和仅保留最新结果的机制。持续输出时，约每 120 ms 以上会在同一读取线程对尾部重新做 [ANSI 处理和路径识别](../crates/workbench-services/src/tasks/log.rs#L140)。路径缓存只在一次解析内有效。高密度错误会拖慢管道消费。[应用层](../crates/workbench-app/src/tools.rs#L519)已按任务身份防串台，但同一任务仍被选中时，隐藏工具页也可能克隆日志并[重建原生富文本](../native/bridge.m#L1448)。
+[任务读取线程 · L268](../crates/workbench-services/src/tasks.rs)有 128 KiB 环形尾部和仅保留最新结果的机制。持续输出时，约每 120 ms 以上会在同一读取线程对尾部重新做 [ANSI 处理和路径识别 · L140](../crates/workbench-services/src/tasks/log.rs)。路径缓存只在一次解析内有效。高密度错误会拖慢管道消费。[应用层 · L519](../crates/workbench-app/src/tools.rs)已按任务身份防串台，但同一任务仍被选中时，隐藏工具页也可能克隆日志并[重建原生富文本 · L1448](../native/bridge.m)。
 
 **建议**　先让后台页继续消费输出、保存最新快照和历史，只在显示时更新视图。再改为按完整新增行解析，保留跨块 UTF-8、ANSI 和回车覆盖状态。限制每次路径解析预算，在任务范围内复用命中结果，文件消失或替换后重新校验。只替换变化区间，保留用户选区和滚动位置。
 
@@ -189,48 +189,48 @@ BASIC-R 主进程约占这组统计的 9%。子进程的启动来源、用途和
 
 ### 07　减少 Codex 会话采集对输入的干扰
 
-[定期采集](../crates/workbench-app/src/terminals.rs#L725)通常按约 3 秒间隔执行，命令结束和切换标签也可能触发。[每个标签的观察逻辑](../crates/workbench-app/src/terminals/checkpoint.rs#L21)在识别进程前后核对身份。已识别为 Codex 时，即便已保存会话 ID，也可能先执行 [wb_footer](../native/bridge.m#L2439)。为了末尾最多 6 行，当前导出整块可见区域，转 NSString、分行再截取。锁定的 Ghostty `src/apprt/embedded.zig:2016–2042` 在渲染状态锁内读取文本。这里读取的是当前画面，并非所有回滚历史。
+[定期采集 · L725](../crates/workbench-app/src/terminals.rs)通常按约 3 秒间隔执行，命令结束和切换标签也可能触发。[每个标签的观察逻辑 · L21](../crates/workbench-app/src/terminals/checkpoint.rs)在识别进程前后核对身份。已识别为 Codex 时，即便已保存会话 ID，也可能先执行 [wb_footer · L2439](../native/bridge.m)。为了末尾最多 6 行，当前导出整块可见区域，转 NSString、分行再截取。锁定的 Ghostty `src/apprt/embedded.zig:2016–2042` 在渲染状态锁内读取文本。这里读取的是当前画面，并非所有回滚历史。
 
-建议将进程是否变化、是否需要识别会话和是否需要读取画面分开。只有待识别、前台进程变化或必要的兜底检查才提取尾部。优先在终端侧限定行数和字节预算。保留[提交草稿前的实时身份核对](../native/bridge.m#L2433)和会话变化后的重新验证。测 1/4/8 会话持续输出、中文输入、快速切换、Codex 退出回到 Shell，检查锁持有时间与回显延迟。不得用过期身份缓存判断填入目标。
+建议将进程是否变化、是否需要识别会话和是否需要读取画面分开。只有待识别、前台进程变化或必要的兜底检查才提取尾部。优先在终端侧限定行数和字节预算。保留[提交草稿前的实时身份核对 · L2433](../native/bridge.m)和会话变化后的重新验证。测 1/4/8 会话持续输出、中文输入、快速切换、Codex 退出回到 Shell，检查锁持有时间与回显延迟。不得用过期身份缓存判断填入目标。
 
 ### 08　让无变化的窗口和服务减少唤醒
 
-[每窗口快速轮询](../crates/workbench-app/src/main.rs#L1905)约 40 ms，[状态轮询](../crates/workbench-app/src/main.rs#L653)在常规项目通常约 400 ms、普通终端约 100 ms，另有[应用级 60 ms 定时器](../crates/workbench-app/src/quick_terminal.rs#L55)。这些是检查频率，不是实际帧率。后台测试已有零工作台重绘，[失焦文件监听](../crates/workbench-app/src/browser.rs#L304)也有暂停逻辑。
+[每窗口快速轮询 · L1905](../crates/workbench-app/src/main.rs)约 40 ms，[状态轮询 · L653](../crates/workbench-app/src/main.rs)在常规项目通常约 400 ms、普通终端约 100 ms，另有[应用级 60 ms 定时器 · L55](../crates/workbench-app/src/quick_terminal.rs)。这些是检查频率，不是实际帧率。后台测试已有零工作台重绘，[失焦文件监听 · L304](../crates/workbench-app/src/browser.rs)也有暂停逻辑。
 
-建议按实际事件触发文本、焦点、菜单、进程结束等更新，保留低频兜底。输入法组合、正在长按关闭项目、弹窗等待及前台拖动保留及时处理。[服务端口检测](../crates/workbench-app/src/tools/services.rs#L513)在活动窗口中可约每秒检查，即使工具页隐藏也可能通知界面。相同状态不重复刷新，启动、停止和失败时仍及时探测。用主线程唤醒次数、空闲 CPU、服务变为就绪的延迟、Command + F 焦点分流和长按取消动画复测。
+建议按实际事件触发文本、焦点、菜单、进程结束等更新，保留低频兜底。输入法组合、正在长按关闭项目、弹窗等待及前台拖动保留及时处理。[服务端口检测 · L513](../crates/workbench-app/src/tools/services.rs)在活动窗口中可约每秒检查，即使工具页隐藏也可能通知界面。相同状态不重复刷新，启动、停止和失败时仍及时探测。用主线程唤醒次数、空闲 CPU、服务变为就绪的延迟、Command + F 焦点分流和长按取消动画复测。
 
 ### 09　复用文件名索引和同文件搜索上下文
 
-[搜索窗口](../crates/workbench-app/src/finder.rs#L171)可保留旧索引，但重新打开后重置刷新状态，在[查询需要索引时](../crates/workbench-app/src/finder.rs#L351)仍可能启动一次后台全扫描。[索引构建](../crates/workbench-services/src/search/index.rs#L14)先读取目录条目，再全局排序并构造匹配键。1 万文件的实测构建耗时约为热查询的 44 倍。先统一监听与索引的目录处理规则，增量更新发生变化的目录，监听断开或事件丢失时全量兜底。遍历之外的排序、构造过程中也要能放弃过期工作。
+[搜索窗口 · L171](../crates/workbench-app/src/finder.rs)可保留旧索引，但重新打开后重置刷新状态，在[查询需要索引时 · L351](../crates/workbench-app/src/finder.rs)仍可能启动一次后台全扫描。[索引构建 · L14](../crates/workbench-services/src/search/index.rs)先读取目录条目，再全局排序并构造匹配键。1 万文件的实测构建耗时约为热查询的 44 倍。先统一监听与索引的目录处理规则，增量更新发生变化的目录，监听断开或事件丢失时全量兜底。遍历之外的排序、构造过程中也要能放弃过期工作。
 
-[搜索结果上下文](../crates/workbench-services/src/search.rs#L261)只显示附近少量行，却会重复读文件。对同一次搜索中连续选择的同一文件保留一份限额快照和行偏移。文件变化时丢弃，跳转与替换时仍校验内容。保留[全文搜索](../crates/workbench-services/src/search/scanner.rs#L184)的取消、结果上限和候选复核。验收包括外部移动、中文目录、忽略规则、同文件 100 次定位、快速输入后取消。
+[搜索结果上下文 · L261](../crates/workbench-services/src/search.rs)只显示附近少量行，却会重复读文件。对同一次搜索中连续选择的同一文件保留一份限额快照和行偏移。文件变化时丢弃，跳转与替换时仍校验内容。保留[全文搜索 · L184](../crates/workbench-services/src/search/scanner.rs)的取消、结果上限和候选复核。验收包括外部移动、中文目录、忽略规则、同文件 100 次定位、快速输入后取消。
 
 ### 10　大仓库的状态、列表和提交历史
 
-[仓库读取](../crates/workbench-services/src/git.rs#L318)会获取全部未跟踪文件。Git 命令已在后台执行，[文件树标记](../crates/workbench-app/src/git/quick.rs#L181)仍会回到 UI 线程逐条计算路径。[变更列表](../crates/workbench-app/src/git/changes.rs#L12)虚拟化了可见行，但分组、勾选、定位和键盘选择会重复生成或遍历全表。[隐藏 Git 页](../crates/workbench-app/src/git.rs#L137)会取消部分只读任务，仍需检查大 Diff 和过期状态快照最后一份引用。多个 Arc 指向同一快照时只算一次负载。
+[仓库读取 · L318](../crates/workbench-services/src/git.rs)会获取全部未跟踪文件。Git 命令已在后台执行，[文件树标记 · L181](../crates/workbench-app/src/git/quick.rs)仍会回到 UI 线程逐条计算路径。[变更列表 · L12](../crates/workbench-app/src/git/changes.rs)虚拟化了可见行，但分组、勾选、定位和键盘选择会重复生成或遍历全表。[隐藏 Git 页 · L137](../crates/workbench-app/src/git.rs)会取消部分只读任务，仍需检查大 Diff 和过期状态快照最后一份引用。多个 Arc 指向同一快照时只算一次负载。
 
-建议后台生成路径标记和分组索引，按仓库、状态版本及选择版本复用。隐藏页优先回收可重建的大差异展示，保留草稿和写入中的审查状态。[过滤提交历史](../crates/workbench-services/src/git/history.rs#L103)找到下一页首条后仍可能读完剩余输出。可评估可取消的分页查询，区分主动提前结束和真正的 Git 错误，确保子进程回收。复测多仓库、同一路径同时有暂存和未暂存修改、重命名、冲突、大补丁与取消读取。
+建议后台生成路径标记和分组索引，按仓库、状态版本及选择版本复用。隐藏页优先回收可重建的大差异展示，保留草稿和写入中的审查状态。[过滤提交历史 · L103](../crates/workbench-services/src/git/history.rs)找到下一页首条后仍可能读完剩余输出。可评估可取消的分页查询，区分主动提前结束和真正的 Git 错误，确保子进程回收。复测多仓库、同一路径同时有暂存和未暂存修改、重命名、冲突、大补丁与取消读取。
 
 ### 11　合并多项目恢复和状态落盘
 
-[会话打开](../crates/workbench-app/src/session.rs#L165)分别读布局、浏览记录，部分场景再读最近项目。每个项目各有写入线程和无界通道。已有消费端合并，但同一批次可能分别保存布局、浏览状态、最近记录。[存储层](../crates/workbench-services/src/workspace.rs#L304)每次更新均需锁、重新读取、序列化和原子落盘。[关闭阶段](../crates/workbench-app/src/session.rs#L114)会等待写线程。最近项目数量上限 8 和整个状态文件 4 MiB 限制不能保证旧项目的所有布局记录都已回收。
+[会话打开 · L165](../crates/workbench-app/src/session.rs)分别读布局、浏览记录，部分场景再读最近项目。每个项目各有写入线程和无界通道。已有消费端合并，但同一批次可能分别保存布局、浏览状态、最近记录。[存储层 · L304](../crates/workbench-services/src/workspace.rs)每次更新均需锁、重新读取、序列化和原子落盘。[关闭阶段 · L114](../crates/workbench-app/src/session.rs)会等待写线程。最近项目数量上限 8 和整个状态文件 4 MiB 限制不能保证旧项目的所有布局记录都已回收。
 
-建议同次恢复共用只读快照，写入时在锁内合并同批字段，保留其他窗口刚写入的内容。队列有界化，只覆盖可合并的旧状态，退出、错误和明确保存动作不能丢失。跟踪文件大小及各字段贡献，避免自动删除仍需恢复的项目状态。[恢复终端](../crates/workbench-app/src/terminals.rs#L139)时优先安排选中标签，其他标签分批恢复并保留原有会话身份。复测 8 个项目、连续拖动、异常退出、双窗口同时写、重启后标签顺序和选中项。
+建议同次恢复共用只读快照，写入时在锁内合并同批字段，保留其他窗口刚写入的内容。队列有界化，只覆盖可合并的旧状态，退出、错误和明确保存动作不能丢失。跟踪文件大小及各字段贡献，避免自动删除仍需恢复的项目状态。[恢复终端 · L139](../crates/workbench-app/src/terminals.rs)时优先安排选中标签，其他标签分批恢复并保留原有会话身份。复测 8 个项目、连续拖动、异常退出、双窗口同时写、重启后标签顺序和选中项。
 
 ### 12　降低标签总览瞬时峰值，观察 GPU 缓冲池
 
-[标签总览](../crates/workbench-app/src/page_overview.rs#L34)连续重绘非当前页。[离屏读回](../vendor/gpui_platform_apple/src/metal_renderer.rs#L630)和[原生缩略图](../native/tab_overview.inc#L228)先处理大尺寸位图，之后再缩小。3600×2058 的两份连续 RGBA 像素约 56.5 MiB，这是单页并存的理论负载，不能乘标签数当作常驻。建议按目标尺寸生成、分帧处理、复用内容未变化的缩略图，关闭总览即取消剩余任务。验证焦点、终端会话、滚动和搜索归属不变。
+[标签总览 · L34](../crates/workbench-app/src/page_overview.rs)连续重绘非当前页。[离屏读回 · L630](../vendor/gpui_platform_apple/src/metal_renderer.rs)和[原生缩略图 · L228](../native/tab_overview.inc)先处理大尺寸位图，之后再缩小。3600×2058 的两份连续 RGBA 像素约 56.5 MiB，这是单页并存的理论负载，不能乘标签数当作常驻。建议按目标尺寸生成、分帧处理、复用内容未变化的缩略图，关闭总览即取消剩余任务。验证焦点、终端会话、滚动和搜索归属不变。
 
-[Metal 实例缓冲池](../vendor/gpui_platform_apple/src/metal_renderer.rs#L47)按需扩容和复用。先记录大场景结束后的空闲块数量、规格和占用，确认实际高水位后再做压力回收。代码中允许的最大单块容量不能当作已用内存。
+[Metal 实例缓冲池 · L47](../vendor/gpui_platform_apple/src/metal_renderer.rs)按需扩容和复用。先记录大场景结束后的空闲块数量、规格和占用，确认实际高水位后再做压力回收。代码中允许的最大单块容量不能当作已用内存。
 
 ### 13　收敛过期预览和配置解析
 
-[预览任务](../crates/workbench-app/src/browser/viewer.rs#L187)生成结果后才核对请求是否仍有效。快速切页时，过期工作可能继续占用 [Markdown 解析锁](../crates/workbench-services/src/preview.rs#L40)。保留线程安全保护，每窗口只排队最新请求，进入昂贵步骤前复核版本。[环境文件分析](../crates/workbench-services/src/syntax/environment.rs#L17)可按文件身份与变更事件短期复用 `.env.example` 键名，避免反复读取。不要持久化配置值。用连续切换大 Markdown、外部修改示例文件、快速输入和撤销验证。
+[预览任务 · L187](../crates/workbench-app/src/browser/viewer.rs)生成结果后才核对请求是否仍有效。快速切页时，过期工作可能继续占用 [Markdown 解析锁 · L40](../crates/workbench-services/src/preview.rs)。保留线程安全保护，每窗口只排队最新请求，进入昂贵步骤前复核版本。[环境文件分析 · L17](../crates/workbench-services/src/syntax/environment.rs)可按文件身份与变更事件短期复用 `.env.example` 键名，避免反复读取。不要持久化配置值。用连续切换大 Markdown、外部修改示例文件、快速输入和撤销验证。
 
 ### 本轮不建议优先动的部分
 
-- [Codex 标签备注](../crates/workbench-app/src/terminals/note.rs#L9)按字素截取标题，[悬停与辅助功能](../crates/workbench-app/src/terminals.rs#L530)可能复制完整备注。普通长度的备注没有证据能解释数百 MiB 占用。可以在备注变化后缓存展示值，优先级低。右键操作响应若有迟滞，先检查[状态轮询](../crates/workbench-app/src/main.rs#L674)。
-- [ZIP 压缩与解压](../crates/workbench-services/src/files/operations/archive.rs#L133)已有流式复制、条目数和展开总量限制。优先减少大量文件创建触发的重复树刷新，无需仅为降低内存替换压缩库。
+- [Codex 标签备注 · L9](../crates/workbench-app/src/terminals/note.rs)按字素截取标题，[悬停与辅助功能 · L530](../crates/workbench-app/src/terminals.rs)可能复制完整备注。普通长度的备注没有证据能解释数百 MiB 占用。可以在备注变化后缓存展示值，优先级低。右键操作响应若有迟滞，先检查[状态轮询 · L674](../crates/workbench-app/src/main.rs)。
+- [ZIP 压缩与解压 · L133](../crates/workbench-services/src/files/operations/archive.rs)已有流式复制、条目数和展开总量限制。优先减少大量文件创建触发的重复树刷新，无需仅为降低内存替换压缩库。
 - 不建议先换全局分配器、减少终端历史、强制限制帧率、强制关闭后台 CLI，或仅凭一次峰值修改 Ghostty 核心。它们影响面大，现有证据更支持先修具体生命周期和重复工作。
 
 ## 5. 实施顺序和回归标准
@@ -244,7 +244,7 @@ BASIC-R 主进程约占这组统计的 9%。子进程的启动来源、用途和
 
 **前台复测仍需解锁 Mac。** 固定同一屏幕、倍率、窗口像素尺寸、主题、数据、终端历史和项目数量。用相同测试包配置做改动前后对照，另取原 BASIC 作为产品基准。分别记录首轮和热运行，给出样本量、中位数、P95、最大值和失败次数。不要将调试包、锁屏测量副本和正式前台包混合比较。
 
-1. 运行 [启动和交互脚本](../scripts/startup.py#L331) 的 30 次启动、100 次按键回显、可见搜索、滚动、拖动和 1/4/8 Shell 空闲测试。已有[历史前台读数](测试与验收报告.md#L2133)可作参考，不能替代本版复测。
+1. 运行 [启动和交互脚本 · L331](../scripts/startup.py) 的 30 次启动、100 次按键回显、可见搜索、滚动、拖动和 1/4/8 Shell 空闲测试。已有[历史前台读数](测试与验收报告.md#2026-12-26-2209-至-2215候选版性能采样)可作参考，不能替代本版复测。
 2. 以独立测试账号数据目录和临时工作区做长时间会话切换、持续输出、关闭再恢复。分开采集主进程、关联 WebKit、CLI、Java 和 Node。记录窗口数、图层、解码资源、PTY、文件描述符及关闭后 5/30/120 秒的回落曲线。
 3. 使用 Instruments 的分配跟踪标记打开前、峰值、关闭后三个时点，结合主线程时间线和 Metal 资源清单，区分仍有所有者的对象、分配器保留和系统图形缓存。每轮只改一个因素。先证明功能一致，再比较性能。
 
