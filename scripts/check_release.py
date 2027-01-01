@@ -53,6 +53,21 @@ done
 """
 
 
+def release_environment(fields, app):
+    """AppKit may use /var and /private/var for the same bundle."""
+    if len(fields) != 3 or fields[2] != "本机测试":
+        return False
+    try:
+        for source, target in zip(fields[:2], (binary_path(app).parent, app / "Contents/Resources/ghostty")):
+            path = Path(source)
+            if (not path.is_absolute() or not target.is_dir()
+                    or path.resolve(strict=True) != target.resolve(strict=True)):
+                return False
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
 def verify_terminals(home, app, folders, seconds):
     """Verify each restored PTY, not just the currently selected one."""
     expected = {str(folder) for folder in folders}
@@ -67,7 +82,7 @@ def verify_terminals(home, app, folders, seconds):
         check_exited(pid)
         pids.add(pid)
         if (len(lines) != 6 or lines[1] not in expected
-                or lines[2:5] != [str(binary_path(app).parent), str(app / "Contents/Resources/ghostty"), "本机测试"]
+                or not release_environment(lines[2:5], app)
                 or not lines[5].startswith("/dev/tty") or lines[5] in ttys):
             raise RuntimeError(f"Terminal identity or environment mismatch in {log.name}")
         ttys.add(lines[5])
@@ -97,7 +112,6 @@ def verify_terminals(home, app, folders, seconds):
 
 def run(driver, app, home, project, kind, seconds=0, *, selected=0):
     binary = binary_path(app)
-    resources = app / "Contents/Resources/ghostty"
     prefix = home / "Library/Application Support/dev.rustworkbench.app"
     prefix.mkdir(parents=True, exist_ok=True)
     state = prefix / "workspaces.json"
@@ -164,10 +178,11 @@ def run(driver, app, home, project, kind, seconds=0, *, selected=0):
     elif marker.is_file():
         lines = marker.read_text().splitlines()
         check_exited(int(lines[0]))
-        if lines[1:] != [str(project), str(binary.parent), str(resources), "本机测试"]:
+        if len(lines) != 5 or lines[1] != str(project) or not release_environment(lines[2:], app):
             raise RuntimeError(f"Incorrect {kind} terminal environment: {lines[1:]}")
         marker.unlink()
     else:
+        p.check_returncode()
         raise RuntimeError(f"{kind} shell failed to report a terminal")
     p.check_returncode()
     check_window_log(diagnostics)
@@ -255,7 +270,11 @@ def main():
         parser.error("--soak requires a duration from 5 to 86400 seconds")
     app = args.app.absolute()
     digest = verify(app)
-    with tempfile.TemporaryDirectory(prefix="BASIC-R Release ") as tmp:
+    previous = args.rollback_from.absolute() if args.rollback_from else None
+    related = (binary_path(previous),) if previous else ()
+    # Wait for the desktop before allocating any staging files.
+    with window_session(binary_path(app), related=related), tempfile.TemporaryDirectory(
+            prefix="BASIC-R Release ") as tmp:
         base = Path(tmp).resolve()
         driver = base / "release-launch"
         subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
@@ -265,18 +284,15 @@ def main():
         document = project / "文档.md"
         contents = "# 安装验证\n中文、组合 e\u0301 与 Emoji 🎉\n"
         document.write_text(contents)
-        if args.rollback_from:
-            previous = args.rollback_from.absolute()
-            with window_session(binary_path(app), related=(binary_path(previous),)):
-                check_rollback(driver, project, previous, app)
+        if previous:
+            check_rollback(driver, project, previous, app)
             print("Release upgrade, rollback and second upgrade verified", flush=True)
             return
-        with window_session(binary_path(app)):
-            for kind in ("ordinary", "project", "reopen"):
-                if verify(app) != digest:
-                    raise RuntimeError("Release changed during test")
-                duration = {"ordinary": 0, "project": args.soak, "reopen": min(8, args.soak)}[kind]
-                run(driver, app, base / ("shell" if kind == "ordinary" else "workspace"), project, kind, duration)
+        for kind in ("ordinary", "project", "reopen"):
+            if verify(app) != digest:
+                raise RuntimeError("Release changed during test")
+            duration = {"ordinary": 0, "project": args.soak, "reopen": min(8, args.soak)}[kind]
+            run(driver, app, base / ("shell" if kind == "ordinary" else "workspace"), project, kind, duration)
         if verify(app) != digest:
             raise RuntimeError("Release changed at exit")
         if document.read_text() != contents:

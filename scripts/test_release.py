@@ -2,6 +2,9 @@
 import contextlib
 import io
 from pathlib import Path
+import plistlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -34,6 +37,24 @@ class RollbackChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "distinct"):
                 release.check_rollback(None, self.root / "project", "early", "latest")
             install.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS bundle resolution")
+    def test_driver_resolves_private_var_without_accepting_another_executable(self):
+        base = self.root.resolve()
+        driver = base / "release-launch"
+        subprocess.run(["/usr/bin/clang", "-fobjc-arc", "-Wall", "-Werror", "-framework", "AppKit",
+                        release.ROOT / "scripts/release-launch.m", "-o", driver], check=True)
+        app = base / "Applications" / release.NAME
+        exe = release.binary_path(app)
+        exe.parent.mkdir(parents=True)
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
+            CFBundleIdentifier="dev.rustworkbench.app", CFBundleExecutable=exe.name, CFBundlePackageType="APPL")))
+        # An existing start marker stops the driver after the identity checks
+        # but before launching any child. A different file must fail earlier.
+        (base / "started").touch()
+        for path, expected in ((exe, 4), (exe.with_name("different"), 3)):
+            path.touch(mode=0o755)
+            self.assertEqual(subprocess.run([driver, path], cwd=base).returncode, expected)
 
     def test_reopen_does_not_recreate_or_overwrite_settings(self):
         config = self.root / "Library/Application Support/dev.rustworkbench.app/config.ghostty"
@@ -71,6 +92,8 @@ class SoakRecords(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.app = self.home / "BASIC-R.app"
+        (self.app / "Contents/MacOS").mkdir(parents=True)
+        (self.app / "Contents/Resources/ghostty").mkdir(parents=True)
         self.folders = [self.home / f"独立目录 {i} 😀" for i in range(8)]
         # These are record parser tests. Never probe the host PID space.
         child_check = patch.object(release, "check_exited")
@@ -100,6 +123,23 @@ class SoakRecords(unittest.TestCase):
         self.assertEqual(self.exited.call_count, 8)
         self.assertFalse(list(self.home.glob("login-*")))
         self.assertFalse(list(self.home.glob("heartbeat-*")))
+
+    def test_resource_path_can_use_another_spelling_of_same_parent(self):
+        alias = self.home / "alias"
+        alias.symlink_to(self.app, target_is_directory=True)
+        login = self.home / "login-202"
+        lines = login.read_text().splitlines()
+        lines[3] = str(alias / "Contents/Resources/ghostty")
+        login.write_text("\n".join(lines) + "\n")
+        self.assertIn("shells=8 ttys=8", self.verify())
+
+    def test_reject_foreign_missing_or_relative_release_directories(self):
+        fields = (self.home / "login-202").read_text().splitlines()[2:5]
+        for index in (0, 1):
+            for wrong in (self.home, self.home / "gone", "Contents/MacOS", ""):
+                other = fields.copy()
+                other[index] = str(wrong)
+                self.assertFalse(release.release_environment(other, self.app))
 
     def test_duplicate_tty(self):
         self.record(7, self.folders[7], 0)

@@ -2,8 +2,21 @@
 // The parent never enumerates, activates or addresses other applications.
 #import <AppKit/AppKit.h>
 #include <libproc.h>
+#include <limits.h>
 #include <mach/mach_time.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
+
+// NSBundle and NSRunningApplication can spell /private/var as /var.
+// Fail closed unless both names resolve to the same executable path.
+static BOOL sameExecutable(NSString *reported, NSString *expected) {
+    char resolved[PATH_MAX], target[PATH_MAX];
+    return reported.isAbsolutePath && expected.isAbsolutePath &&
+        realpath(reported.fileSystemRepresentation, resolved) &&
+        realpath(expected.fileSystemRepresentation, target) &&
+        strcmp(resolved, target) == 0;
+}
 
 static BOOL measure(NSTask *child, NSTimeInterval elapsed) {
     // Only measure the exact live subprocess started by this driver.
@@ -37,7 +50,7 @@ int main(int argc, const char **argv) {
         NSBundle *bundle = [NSBundle bundleWithURL:exe.URLByDeletingLastPathComponent
             .URLByDeletingLastPathComponent.URLByDeletingLastPathComponent];
         if (![bundle.bundleIdentifier isEqualToString:@"dev.rustworkbench.app"] ||
-            ![bundle.executablePath isEqualToString:path]) return 3;
+            !sameExecutable(bundle.executablePath, path)) return 3;
         NSURL *marker = [NSURL fileURLWithPath:@"started" relativeToURL:
             [NSURL fileURLWithPath:NSFileManager.defaultManager.currentDirectoryPath isDirectory:YES]];
         if ([marker checkResourceIsReachableAndReturnError:nil]) return 4;
@@ -78,7 +91,7 @@ int main(int argc, const char **argv) {
                 NSRunningApplication *app =
                     [NSRunningApplication runningApplicationWithProcessIdentifier:child.processIdentifier];
                 if (!app.finishedLaunching || ![app.bundleIdentifier isEqualToString:bundle.bundleIdentifier]
-                        || ![app.executableURL.path isEqualToString:path] || !child.running) continue;
+                        || !sameExecutable(app.executableURL.path, path) || !child.running) continue;
                 // An app using applicationShouldTerminate can decline immediate
                 // termination and then exit asynchronously through its normal UI.
                 BOOL immediate = [app terminate];
